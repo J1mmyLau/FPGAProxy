@@ -1,0 +1,2 @@
+# Keep logs in a 16 KB shared-memory ring buffer (read with `logread`) instead of a file in RAM.
+SYSLOGD_ARGS="-C16"

@@ -1,0 +1,6 @@
+example.cn
+full:only.example.org
+domain:sub.example.net
+keyword:ignored
+regexp:^x$
+CHINA.test:@cn

@@ -1,0 +1,26 @@
+--- a/src/core/udp.c
++++ b/src/core/udp.c
+@@ -65,6 +65,10 @@
+ 
+ #include <string.h>
+ 
++#ifdef LWIP_HOOK_FILENAME
++#include LWIP_HOOK_FILENAME
++#endif
++
+ #ifndef UDP_LOCAL_PORT_RANGE_START
+ /* From http://www.iana.org/assignments/port-numbers:
+    "The Dynamic and/or Private Ports are those from 49152 through 65535" */
+@@ -309,6 +313,12 @@
+   if (pcb == NULL) {
+     pcb = uncon_pcb;
+   }
++#ifdef LWIP_HOOK_UDP_CATCHALL
++  /* Transparent proxy: datagrams to any other port go to the catch-all pcb. */
++  if (pcb == NULL) {
++    pcb = LWIP_HOOK_UDP_CATCHALL(inp);
++  }
++#endif /* LWIP_HOOK_UDP_CATCHALL */
+ 
+   /* Check checksum if this is a match or if it was directed at us. */
+   if (pcb != NULL) {

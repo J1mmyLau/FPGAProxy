@@ -1,0 +1,34 @@
+# Dependency revisions this project was built and validated with (name, commit, repository).
+# env/setup-deps.sh checks every repository out at these commits.
+# lwip = STABLE-2_2_1_RELEASE, buildroot = 2026.02.3.
+buildroot                            679b9ead7620bbf193620d1ebf56f53c1764d37a https://github.com/buildroot/buildroot.git
+litedram                             17c5b519091b4b13e53b3df00c9be17f70139ecd https://github.com/enjoy-digital/litedram.git
+litedsp                              16d2bd1de28306cc8634e29d10508d640a72fc53 https://github.com/enjoy-digital/litedsp.git
+liteeth                              9c0fae3f19bc4d9dbf261fb52d98a32c8236a2e6 https://github.com/enjoy-digital/liteeth.git
+litei2c                              9aadd8b9fab3c70fecd2ecbd718dddabf927fc81 https://github.com/litex-hub/litei2c.git
+liteiclink                           9ebb1cd86ded2424fc20dee3ba3c379ee25324ad https://github.com/enjoy-digital/liteiclink.git
+litejesd204                          2743913aa22a940d43fccbe8128cadbc3df75a6e https://github.com/enjoy-digital/litejesd204.git
+litenvme                             404a7d1ac9c376b758a4365b37ea9c0294a3104c https://github.com/enjoy-digital/litenvme.git
+litepcie                             2d7377ad52eac5a0f17871f23d98e08a7cad3faf https://github.com/enjoy-digital/litepcie.git
+litesata                             238b95db5fad5a6542b44d18061588545dd40536 https://github.com/enjoy-digital/litesata.git
+litescope                            1ed85cb16d9a4c2d1f682d2654a6a4762e2ce308 https://github.com/enjoy-digital/litescope.git
+litesdcard                           376330c56ab83362b2c01b409649c4acd2dda48c https://github.com/enjoy-digital/litesdcard.git
+litespi                              195be99b09bb9bf9fbadc49c899cd12762a770ec https://github.com/litex-hub/litespi.git
+litex                                210fd960858244439d7cb0d3a5073fa0803930a5 https://github.com/enjoy-digital/litex.git
+litex-boards                         a443ff519498e9bc79467d6d7d5a208bf1fee793 https://github.com/litex-hub/litex-boards.git
+lwip                                 77dcd25a72509eb83f72b033d219b1d40cd8eb95 https://github.com/lwip-tcpip/lwip.git
+migen                                4c2ae8dfeea37f235b52acb8166f12acaaae4f7c https://git.m-labs.hk/M-Labs/migen.git
+pythondata-cpu-lm32                  0f1d1b91202b95a9b749a745848430d64afb4400 https://github.com/litex-hub/pythondata-cpu-lm32.git
+pythondata-cpu-minerva               ab328774891c70694c6576be19d1d3e427d9f435 https://github.com/litex-hub/pythondata-cpu-minerva.git
+pythondata-cpu-mor1kx                ba6ea16dc1250ac138ea0d923af4f91da790892f https://github.com/litex-hub/pythondata-cpu-mor1kx.git
+pythondata-cpu-naxriscv              20da269306bb3bfabd09de08d4c1be1fbc202474 https://github.com/litex-hub/pythondata-cpu-naxriscv.git
+pythondata-cpu-sentinel              7ec5e1e5db1a53910e4c58ae4c098ebce3f9591f https://github.com/litex-hub/pythondata-cpu-sentinel.git
+pythondata-cpu-serv                  111947d7ab652c28642d7ff0a528dae293ca4601 https://github.com/litex-hub/pythondata-cpu-serv.git
+pythondata-cpu-veer_eh1              8d01ede7ea2ff40d4526616b0e2c91de0142508e https://github.com/litex-hub/pythondata-cpu-veer_eh1.git
+pythondata-cpu-vexiiriscv            15cfab529a17c473d0fc75edf3f409eb374cef35 https://github.com/litex-hub/pythondata-cpu-vexiiriscv.git
+pythondata-cpu-vexriscv              642ecfed1c84460555d6d803d660cc60cfc1ecb6 https://github.com/litex-hub/pythondata-cpu-vexriscv.git
+pythondata-cpu-vexriscv-smp          0b753ec77b18da33a056ff77c5b100309cfe6b59 https://github.com/litex-hub/pythondata-cpu-vexriscv-smp.git
+pythondata-misc-tapcfg               a12c3f592c99f9c082fdc68c065b81cbd6e6b238 https://github.com/litex-hub/pythondata-misc-tapcfg.git
+pythondata-misc-usb_ohci             17c1d3d6548ea267e19aec3cb6d2e64335a1bb2a https://github.com/litex-hub/pythondata-misc-usb_ohci.git
+pythondata-software-compiler_rt      6eb76609c9627bf26635e57c63fb22cda7115887 https://github.com/litex-hub/pythondata-software-compiler_rt.git
+pythondata-software-picolibc         6a13ccce7c575b32c102dd9dc52178505b81fe39 https://github.com/litex-hub/pythondata-software-picolibc.git

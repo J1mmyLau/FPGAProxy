@@ -1,0 +1,41 @@
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -648,6 +648,13 @@
+     }
+   }
+ 
++#ifdef LWIP_HOOK_IP4_INTERCEPT
++  /* Transparent proxy: let the stack terminate selected packets addressed to other hosts. */
++  if ((netif == NULL) && LWIP_HOOK_IP4_INTERCEPT(p, iphdr, inp)) {
++    netif = inp;
++  }
++#endif /* LWIP_HOOK_IP4_INTERCEPT */
++
+   /* packet not for us? */
+   if (netif == NULL) {
+     /* packet not for us, route or discard */
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -357,6 +357,13 @@
+       prev = lpcb_prev;
+     }
+ #endif /* SO_REUSE */
++#ifdef LWIP_HOOK_TCP_CATCHALL
++    /* Transparent proxy: connections to any other port go to the catch-all listener. */
++    if (lpcb == NULL) {
++      lpcb = LWIP_HOOK_TCP_CATCHALL(ip_data.current_input_netif);
++      prev = NULL;
++    }
++#endif /* LWIP_HOOK_TCP_CATCHALL */
+     if (lpcb != NULL) {
+       /* Move this PCB to the front of the list so that subsequent
+          lookups will be faster (we exploit locality in TCP segment
+@@ -675,7 +682,7 @@
+     /* Set up the new PCB. */
+     ip_addr_copy(npcb->local_ip, *ip_current_dest_addr());
+     ip_addr_copy(npcb->remote_ip, *ip_current_src_addr());
+-    npcb->local_port = pcb->local_port;
++    npcb->local_port = tcphdr->dest; /* Same as pcb->local_port, except for catch-all listeners. */
+     npcb->remote_port = tcphdr->src;
+     npcb->state = SYN_RCVD;
+     npcb->rcv_nxt = seqno + 1;

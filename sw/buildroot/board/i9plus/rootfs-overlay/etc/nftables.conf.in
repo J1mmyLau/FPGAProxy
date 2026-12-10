@@ -1,0 +1,41 @@
+#!/usr/sbin/nft -f
+# Router firewall/NAT template: @VARS@ are substituted by /etc/init.d/S45router.
+
+flush ruleset
+
+table ip filter {
+    flowtable fastpath {
+        hook ingress priority 0
+        devices = { "@LAN_IF@", "@WAN_IF@" }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        ct state invalid drop
+        iif "lo" accept
+        iifname "@LAN_IF@" accept
+        iifname "@WAN_IF@" udp sport 67 udp dport 68 accept
+        iifname "@WAN_IF@" icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+        @SSH_WAN_RULE@
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        @FLOW_OFFLOAD_RULE@
+        ct state established,related accept
+        ct state invalid drop
+        iifname "@LAN_IF@" oifname "@WAN_IF@" accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "@WAN_IF@" masquerade
+    }
+}

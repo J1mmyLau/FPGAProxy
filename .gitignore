@@ -1,0 +1,15 @@
+# Build outputs and fetched dependencies
+/build/
+/deps/
+/.venv/
+/images/
+__pycache__/
+*.pyc
+*.o
+.DS_Store
+.nfs*
+# Firmware images written next to their Makefile
+/sw/baremetal/*/*.elf
+/sw/baremetal/*/*.bin
+/sw/baremetal/*/*.map
+/sw/baremetal/*/*.d

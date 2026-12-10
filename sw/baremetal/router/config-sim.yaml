@@ -1,0 +1,37 @@
+#i9cfg  simulation end-to-end test (scripts/sim-e2e.sh)
+redir-port: 7892
+wan-ip: 10.0.0.2/24
+wan-gateway: 10.0.0.1
+wan-dns: 10.0.0.1
+ntp-server: 10.0.0.1
+secret: i9-api-secret
+proxies:
+  - {name: ss1, type: ss, server: 10.0.0.1, port: 8388, cipher: chacha20-ietf-poly1305, password: "i9-test-password", udp: true}
+  - {name: ss22, type: ss, server: 10.0.0.1, port: 8389, cipher: 2022-blake3-chacha20-poly1305, password: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", udp: true}
+  - {name: vm1, type: vmess, server: 10.0.0.1, port: 10086, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, alterId: 0, cipher: auto, udp: true}
+  - {name: ssaes, type: ss, server: 10.0.0.1, port: 8390, cipher: aes-256-gcm, password: "i9-test-password"}
+  - {name: vmaes, type: vmess, server: 10.0.0.1, port: 10086, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, alterId: 0, cipher: aes-128-gcm}
+  - {name: s5, type: socks5, server: 10.0.0.1, port: 1080, username: u1, password: pw2}
+  - {name: hp, type: http, server: 10.0.0.1, port: 3128}
+proxy-groups:
+  - {name: SEL, type: select, proxies: [ss1, REJECT]}
+rule-providers:
+  ads: {type: http, behavior: classical, url: "http://example.invalid/ads.yaml", path: ./ads.yaml}
+rules:
+  - DOMAIN,direct.test,DIRECT
+  - DOMAIN-SUFFIX,nat.test,DIRECT
+  - RULE-SET,ads,REJECT
+  - GEOIP,TEST,REJECT
+  - IP-CIDR,203.0.113.30/32,SEL
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - DOMAIN-SUFFIX,udp-ss.test,ss1
+  - DOMAIN-SUFFIX,udp-ss22.test,ss22
+  - DOMAIN-SUFFIX,udp-vm.test,vm1
+  - IP-CIDR,203.0.113.20/32,vm1
+  - IP-CIDR,203.0.113.21/32,ss22
+  - IP-CIDR,203.0.113.22/32,s5
+  - IP-CIDR,203.0.113.23/32,hp
+  - IP-CIDR,203.0.113.24/32,ssaes
+  - IP-CIDR,203.0.113.25/32,vmaes
+  - IP-CIDR,10.0.0.0/8,DIRECT
+  - MATCH,ss1

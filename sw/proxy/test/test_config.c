@@ -1,0 +1,194 @@
+/* Host test: mihomo-style config parsing, rule routing, SNI/Host sniffing. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "../core/pc_config.h"
+#include "../core/pc_ruledb.h"
+
+int pc_prefer_hw = 0;
+void pc_random(uint8_t *b, size_t n) { for (size_t i = 0; i < n; i++) b[i] = (uint8_t)rand(); }
+void *pc_alloc(size_t n) { return malloc(n); }
+void pc_free(void *p) { free(p); }
+int64_t pc_time(void) { return 0; }
+
+static int fails;
+#define CHECK(c, ...) do { int _ok = (c); printf("%s ", _ok ? "PASS" : "FAIL"); printf(__VA_ARGS__); \
+    printf("\n"); if (!_ok) fails++; } while (0)
+
+static const char *conf =
+    "# subscription style\n"
+    "redir-port: 7892\n"
+    "mixed-port: 7890\n"
+    "allow-lan: true\n"
+    "proxies:\n"
+    "  - {name: \"HK 01\", type: ss, server: 1.2.3.4, port: 8388, cipher: chacha20-ietf-poly1305, password: \"p,w#1\", udp: true}\n"
+    "  - name: jp\n"
+    "    type: ss\n"
+    "    server: jp.example.org\n"
+    "    port: 443\n"
+    "    cipher: chacha20-ietf-poly1305\n"
+    "    password: 'secret'   # comment\n"
+    "proxy-groups:\n"
+    "  - name: auto\n"
+    "    type: select\n"
+    "    proxies: [jp, \"HK 01\"]\n"
+    "rules:\n"
+    "  - DOMAIN-SUFFIX,cn,DIRECT\n"
+    "  - DOMAIN-KEYWORD,google,HK 01\n"
+    "  - DOMAIN,ads.example.com,REJECT\n"
+    "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n"
+    "  - GEOIP,CN,DIRECT\n"
+    "  - MATCH,auto\n";
+
+static int route(pc_config_t *c, const char *dom, uint32_t ip) {
+    pc_match_t m = {dom, ip, 0x0a000001, 443, 0};
+    return pc_route(c, &m, NULL);
+}
+
+int main(int argc, char **argv) {
+    const char *err; int line;
+    pc_config_t *cfg = pc_config_load(conf, &err, &line);
+    CHECK(cfg != NULL, "parse (%s at line %d)", err ? err : "ok", line);
+    if (!cfg) return 1;
+    CHECK(cfg->n_outbounds == 2 && !strcmp(cfg->outbounds[0].name, "HK 01") && cfg->outbounds[0].port == 8388
+          && cfg->outbounds[0].udp && !strcmp(cfg->outbounds[1].server, "jp.example.org") && cfg->outbounds[1].port == 443,
+          "outbounds (%d)", cfg->n_outbounds);
+    CHECK(cfg->n_rules == 6 && cfg->n_skipped == 1 && cfg->redir_port == 7892, "rules (%d, GEOIP without database skipped)", cfg->n_rules);
+    CHECK(route(cfg, "www.baidu.cn", 0) == PC_TARGET_DIRECT, "suffix -> DIRECT");
+    CHECK(route(cfg, "cn", 0) == PC_TARGET_DIRECT, "suffix exact -> DIRECT");
+    CHECK(route(cfg, "xcn.com", 0) == 1, "suffix boundary -> MATCH (auto: jp)");
+    CHECK(route(cfg, "WWW.Google.com", 0) == 0, "keyword (case) -> HK 01");
+    CHECK(route(cfg, "ads.example.com", 0) == PC_TARGET_REJECT, "domain -> REJECT");
+    CHECK(route(cfg, NULL, 0xc0a80105) == PC_TARGET_DIRECT, "ip-cidr -> DIRECT");
+    CHECK(route(cfg, NULL, 0x08080808) == 1, "match -> group auto -> jp");
+    CHECK(pc_group_select(cfg, "auto", "HK 01") == 0 && route(cfg, NULL, 0x08080808) == 0, "select group member at run time");
+    pc_config_free(cfg);
+
+    /* Groups (block lists, nesting), new rule types, first-match order across indexes. */
+    const char *c2 =
+        "mode: rule\nsecret: abc\n"
+        "proxies:\n"
+        "  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x}\n"
+        "  - {name: b, type: vmess, server: 2.2.2.2, port: 2, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, alterId: 0, reality-opts: {public-key: k, short-id: s}}\n"
+        "proxy-groups:\n"
+        "  - name: PROXY\n    type: select\n    proxies:\n      - b\n      - a\n      - DIRECT\n"
+        "  - {name: TOP, type: select, proxies: [PROXY, REJECT]}\n"
+        "rules:\n"
+        "  - DST-PORT,123,DIRECT\n"
+        "  - NETWORK,udp,a\n"
+        "  - SRC-IP-CIDR,10.0.0.9/32,REJECT\n"
+        "  - DOMAIN-SUFFIX,example.org,TOP\n"
+        "  - IP-CIDR,1.2.3.0/24,a\n"
+        "  - DOMAIN,www.example.org,DIRECT\n"
+        "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n"
+        "  - MATCH,PROXY\n";
+    cfg = pc_config_load(c2, &err, &line);
+    CHECK(cfg && cfg->n_groups == 2 && cfg->groups[0].n == 3 && !strcmp(cfg->secret, "abc"), "groups, block list members (%s)", err ? err : "ok");
+    if (cfg) {
+        pc_match_t m = {"www.example.org", 0x01020304, 0x0a000001, 443, 0};
+        int r = pc_route(cfg, &m, NULL);
+        CHECK(r == 1, "suffix (rule 4) before exact (rule 6) and ip (rule 5): TOP -> PROXY -> b (%d)", r);
+        m.dst_port = 123;
+        CHECK(pc_route(cfg, &m, NULL) == PC_TARGET_DIRECT, "DST-PORT first");
+        m.dst_port = 443; m.udp = 1;
+        CHECK(pc_route(cfg, &m, NULL) == 0, "NETWORK,udp");
+        m.udp = 0; m.src_ip = 0x0a000009;
+        CHECK(pc_route(cfg, &m, NULL) == PC_TARGET_REJECT, "SRC-IP-CIDR");
+        m.src_ip = 1; m.domain = "other.net";
+        CHECK(pc_route(cfg, &m, NULL) == 0, "IP-CIDR when no domain rule matches");
+        m.dst_ip = 0x05050505; int rule;
+        CHECK(pc_route(cfg, &m, &rule) == 1 && rule == 6, "MATCH -> PROXY -> b (rule %d)", rule);
+        CHECK(pc_group_select(cfg, "PROXY", "DIRECT") == 0 && pc_route(cfg, &m, NULL) == PC_TARGET_DIRECT, "PROXY -> DIRECT");
+        CHECK(pc_group_select(cfg, "TOP", "nope") < 0 && pc_group_select(cfg, "a", "b") < 0, "bad selections refused");
+        CHECK(cfg->n_skipped == 1, "AND rule skipped");
+        pc_config_free(cfg);
+    }
+
+    /* Many rules: indexed matching keeps the first match, and is fast. */
+    {
+        size_t cap = 4u << 20; char *big = malloc(cap); size_t n = 0;
+        n += (size_t)sprintf(big + n, "proxies:\n  - {name: p, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x}\nrules:\n");
+        for (int i = 0; i < 50000; i++) {
+            if (i % 3 == 0) n += (size_t)sprintf(big + n, "  - DOMAIN-SUFFIX,d%d.example%d.com,%s\n", i, i % 7, i % 2 ? "p" : "DIRECT");
+            else if (i % 3 == 1) n += (size_t)sprintf(big + n, "  - DOMAIN,host%d.net,%s\n", i, i % 2 ? "p" : "REJECT");
+            else n += (size_t)sprintf(big + n, "  - IP-CIDR,%d.%d.%d.0/24,%s\n", 20 + i % 200, (i / 200) % 256, i % 256, i % 2 ? "p" : "DIRECT");
+        }
+        n += (size_t)sprintf(big + n, "  - DOMAIN-SUFFIX,example3.com,REJECT\n  - MATCH,p\n");
+        clock_t t0 = clock();
+        cfg = pc_config_load(big, &err, &line);
+        double tl = (double)(clock() - t0) / CLOCKS_PER_SEC;
+        CHECK(cfg && cfg->n_rules == 50002, "50000 rules loaded in %.0f ms (%s)", tl * 1e3, err ? err : "ok");
+        if (cfg) {
+            int ok = 1;
+            pc_match_t m = {0};
+            m.domain = "a.d3.example3.com";  ok &= pc_route(cfg, &m, NULL) == 0;          /* rule 3 (p), before the late REJECT */
+            m.domain = "x.example3.com";     ok &= pc_route(cfg, &m, NULL) == PC_TARGET_REJECT;
+            m.domain = "host4.net";          ok &= pc_route(cfg, &m, NULL) == PC_TARGET_REJECT;
+            m.domain = "host7.net";          ok &= pc_route(cfg, &m, NULL) == 0;
+            m.domain = NULL; m.dst_ip = (22u << 24) | (0u << 16) | (2u << 8) | 9; ok &= pc_route(cfg, &m, NULL) == PC_TARGET_DIRECT;
+            m.dst_ip = 0x7f000001;           ok &= pc_route(cfg, &m, NULL) == 0;          /* MATCH */
+            t0 = clock();
+            for (int i = 0; i < 100000; i++) { m.domain = "www.something.example5.org"; m.dst_ip = (uint32_t)i * 2654435761u; pc_route(cfg, &m, NULL); }
+            double tr = (double)(clock() - t0) / CLOCKS_PER_SEC;
+            CHECK(ok, "first match across 50000 indexed rules; %.2f us per lookup", tr * 1e6 / 100000);
+            pc_config_free(cfg);
+        }
+        free(big);
+    }
+
+    /* Rule database (built by scripts/mkruledb.py from test/ruledb/, see run_unit.sh). */
+    if (getenv("RULEDB")) {
+        FILE *f = fopen(getenv("RULEDB"), "rb");
+        static uint8_t db[1 << 20];
+        size_t n = f ? fread(db, 1, sizeof(db), f) : 0;
+        if (f) fclose(f);
+        CHECK(pc_ruledb_attach(db, n) == 0 && pc_ruledb_sections() == 4, "rule database attached (%d sections)", pc_ruledb_sections());
+        const char *c3 =
+            "proxies:\n  - {name: p, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x}\n"
+            "rule-providers:\n  ads: {type: http, behavior: classical, url: http://x, path: ./ads.yaml}\n"
+            "rules:\n  - RULE-SET,ads,REJECT\n  - GEOSITE,sites,DIRECT\n  - GEOIP,TEST,p\n  - GEOIP,nowhere,REJECT\n  - MATCH,DIRECT\n";
+        cfg = pc_config_load(c3, &err, &line);
+        CHECK(cfg && cfg->n_skipped == 1, "GEOIP / GEOSITE / RULE-SET rules (%s, %d skipped)", err ? err : "ok", cfg ? cfg->n_skipped : -1);
+        if (cfg) {
+            struct { const char *d; uint32_t ip; int want; } t[] = {
+                {"a.b.rs-blocked.test", 1, PC_TARGET_REJECT}, {"rs-blocked.test", 1, PC_TARGET_REJECT},
+                {"exact.rs.test", 1, PC_TARGET_REJECT}, {"x.exact.rs.test", 1, PC_TARGET_DIRECT},
+                {NULL, 0xc0000205, PC_TARGET_REJECT}, {NULL, 0xcb007150, PC_TARGET_REJECT},   /* ip:ads */
+                {"www.example.cn", 1, PC_TARGET_DIRECT}, {"only.example.org", 0xc6336401, PC_TARGET_DIRECT},
+                {"x.only.example.org", 0xc6336401, 0}, {"sub.example.net", 1, PC_TARGET_DIRECT},
+                {"china.test", 1, PC_TARGET_DIRECT},
+                {NULL, 0xc63364ff, 0}, {NULL, 0x64400001, 0}, {NULL, 0x647fffff, 0}, {NULL, 0x64800000, PC_TARGET_DIRECT},
+                {NULL, 0xcb0071ff, 0}, {NULL, 0xcb00713f, PC_TARGET_DIRECT}, {NULL, 0x01020304, PC_TARGET_DIRECT},
+            };
+            int ok = 1;
+            for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+                pc_match_t m = {t[i].d, t[i].ip, 0, 80, 0};
+                int r = pc_route(cfg, &m, NULL);
+                if (r != t[i].want) { printf("  case %zu (%s %08x): %d, expected %d\n", i, t[i].d ? t[i].d : "-", (unsigned)t[i].ip, r, t[i].want); ok = 0; }
+            }
+            CHECK(ok, "database lookups: domain sets (suffix/full), merged IP ranges, rule order");
+            pc_config_free(cfg);
+        }
+        pc_ruledb_attach(NULL, 0);
+    }
+
+    char host[256];
+    const char *http = "GET /x HTTP/1.1\r\nUser-Agent: t\r\nHost: Example.COM:8080\r\n\r\n";
+    CHECK(pc_sniff_host((const uint8_t *)http, strlen(http), host, sizeof(host)) == 1 && !strcmp(host, "Example.COM"),
+          "http host (%s)", host);
+    CHECK(pc_sniff_host((const uint8_t *)http, 10, host, sizeof(host)) == -1, "http partial -> need more");
+    CHECK(pc_sniff_host((const uint8_t *)"SSH-2.0-OpenSSH", 15, host, sizeof(host)) == 0, "ssh -> not sniffable");
+    if (argc > 1) {
+        FILE *f = fopen(argv[1], "rb"); uint8_t ch[4096]; size_t n = fread(ch, 1, sizeof(ch), f); fclose(f);
+        CHECK(pc_sniff_host(ch, n, host, sizeof(host)) == 1 && !strcmp(host, "www.google.com"),
+              "tls sni (%s, %zu byte ClientHello)", host, n);
+        CHECK(pc_sniff_host(ch, 100, host, sizeof(host)) == -1, "tls partial -> need more");
+    }
+    const char *bad = "proxies:\n  - {name: x, type: vmess9, server: a, port: 1}\n";
+    CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown type rejected (%s)", err);
+    bad = "rules:\n  - MATCH,nowhere\n";
+    CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown rule target rejected (%s)", err);
+    printf("RESULT: %s\n", fails ? "FAIL" : "ALL PASS");
+    return fails != 0;
+}

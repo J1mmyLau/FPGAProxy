@@ -1,0 +1,286 @@
+#!/bin/bash
+# Inside the test container (root, NET_ADMIN): run the simulated router and test it.
+MB="${1:-1}"
+CONNS="${2:-1000}"
+ONLY="${3:-}"          # "conc" / "nat": boot, then only the concurrency / DIRECT-by-NAT tests.
+ulimit -n 65536        # Servers and clients of the concurrency test (thousands of sockets).
+GW=/w/build/sim-e2e-${E2E_CPU:-vexriscv}/gateware
+W=/tmp/e2e; mkdir -p $W/www; cd $W
+: > $W/console.log
+fail=0
+ok()  { echo "PASS $*"; }
+bad() { echo "FAIL $*"; fail=1; }
+console() { tr -d '\000' < $W/console.log; }
+wait_for() { for i in $(seq 1 "$2"); do console | grep -aq "$1" && return 0; sleep 2; done; return 1; }
+
+# Run from a local copy (executing the simulator from NFS can end in SIGBUS).
+mkdir -p $W/gw && cp -a $GW/. $W/gw/
+if [ -n "${E2E_GDB:-}" ]; then   # Debug: backtrace of a simulator crash in $W/gdb.log.
+    ( cd $W/gw && tail -f /dev/null | gdb -q -batch -ex "set logging file $W/gdb.log" \
+        -ex "set logging redirect on" -ex "set logging enabled on" -ex "handle SIGPIPE nostop noprint" \
+        -ex run -ex bt -ex "info registers rip" --args ./obj_dir/Vsim > $W/console.log 2>&1 ) &
+else
+    # No ASLR (as under gdb): the simulator's host-side code crashed (SIGBUS) with some layouts.
+    ( cd $W/gw && tail -f /dev/null | setarch "$(uname -m)" -R stdbuf -oL -eL ./obj_dir/Vsim > $W/console.log 2>&1 ) &
+fi
+# WAN side in its own namespace (so LAN traffic has to go through the simulated router), set up as
+# soon as the simulator has created tap1: the firmware's first NTP query then gets an answer.
+for i in $(seq 1 300); do ip link show tap1 > /dev/null 2>&1 && break; sleep 1; done
+ip netns add wan
+ip link set tap1 netns wan
+ip netns exec wan ip addr add 10.0.0.1/24 dev tap1
+ip netns exec wan ip addr add 10.0.0.3/24 dev tap1     # *.nat.test (DIRECT TCP by NAT)
+ip netns exec wan ip link set tap1 up
+ip netns exec wan ip link set lo up
+echo hello > www/hello.txt
+head -c $((MB * 1048576)) /dev/urandom > www/blob
+W_() { ip netns exec wan "$@"; }
+# HTTP server: GET files, POST returns the md5 of the (fully read) body.
+W_ python3 - > /dev/null 2>&1 <<'PY' &
+import hashlib, http.server, os
+os.chdir("/tmp/e2e/www")
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        n, h = int(self.headers["Content-Length"]), hashlib.md5()
+        while n:
+            b = self.rfile.read(min(n, 65536)); h.update(b); n -= len(b)
+        r = h.hexdigest().encode(); self.send_response(200)
+        self.send_header("Content-Length", str(len(r))); self.end_headers(); self.wfile.write(r)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()     # 10.0.0.1 and .3
+PY
+# Long relay timeout / keepalive: the simulated router answers ~1000x slower than real time.
+W_ ssserver -U -s 10.0.0.1:8388 -m chacha20-ietf-poly1305 -k i9-test-password --timeout 7200 --tcp-keep-alive 7200 > $W/ss.log 2>&1 &
+W_ ssserver -U -s 10.0.0.1:8390 -m aes-256-gcm -k i9-test-password > $W/ssaes.log 2>&1 &
+W_ ssserver -U -s 10.0.0.1:8389 -m 2022-blake3-chacha20-poly1305 -k AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8= > $W/ss22.log 2>&1 &
+cat > $W/sb.json <<'JSON'
+{"log": {"level": "warn"},
+ "inbounds": [
+  {"type": "vmess", "listen": "10.0.0.1", "listen_port": 10086, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 0}]},
+  {"type": "socks", "listen": "10.0.0.1", "listen_port": 1080, "users": [{"username": "u1", "password": "pw2"}]},
+  {"type": "http", "listen": "10.0.0.1", "listen_port": 3128}],
+ "outbounds": [{"type": "direct"}]}
+JSON
+W_ sing-box run -c $W/sb.json > $W/sb.log 2>&1 &
+# DNS (*.nat.test -> 10.0.0.3, every other name -> 10.0.0.1), NTP, UDP echo, and the "hold"
+# server of the concurrency test.
+W_ python3 - > /dev/null 2>&1 <<'PY' &
+import socket, struct, threading, time
+def dns():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("10.0.0.1", 53))
+    while True:
+        q, a = s.recvfrom(512)
+        i = 12
+        while q[i]: i += q[i] + 1
+        qend = i + 5
+        r = q[:2] + b"\x81\x80" + q[4:6] + b"\x00\x01\x00\x00\x00\x00" + q[12:qend]
+        nat = q[12:qend - 4].lower().endswith(b"\x03nat\x04test\x00")
+        r += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + socket.inet_aton("10.0.0.3" if nat else "10.0.0.1")
+        s.sendto(r, a)
+def ntp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("10.0.0.1", 123))
+    while True:
+        q, a = s.recvfrom(512)
+        if len(q) < 48: continue
+        t = time.time() + 2208988800
+        ts = struct.pack("!II", int(t), int((t % 1) * 2**32))
+        s.sendto(bytes([0x24, 1, 0, 0xec]) + bytes(8) + b"LOCL" + ts + q[40:48] + ts + ts, a)
+def echo():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("10.0.0.1", 5353))
+    while True:
+        d, a = s.recvfrom(65535); s.sendto(d, a)
+for f in (dns, ntp, echo): threading.Thread(target=f, daemon=True).start()
+while True: time.sleep(3600)
+PY
+W_ python3 - "$CONNS" > $W/hold.log 2>&1 <<'PY' &
+import asyncio, sys
+import time
+N = int(sys.argv[1]); st = {"cur": 0, "peak": 0, "arrived": 0, "t": time.time()}
+ev = asyncio.Event()
+send_sem = asyncio.Semaphore(4)
+async def watchdog():           # Answer everyone once all arrived, or after 15 min without arrivals.
+    while not ev.is_set():
+        await asyncio.sleep(5)
+        if st["arrived"] and time.time() - st["t"] > 900: ev.set()
+async def h(r, w):
+    st["cur"] += 1; st["peak"] = max(st["peak"], st["cur"])
+    try:
+        await r.readuntil(b"\r\n\r\n")
+        st["arrived"] += 1; st["t"] = time.time()
+        if st["arrived"] >= N: ev.set()
+        await ev.wait()
+        async with send_sem:                 # Responses a few at a time (a burst of N would
+            await asyncio.sleep(0.3)         # overflow the simulated router's MAC).
+            body = str(st["peak"]).encode()
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)); await w.drain()
+    except Exception as e: print("hold:", e, flush=True)
+    finally: st["cur"] -= 1; w.close()
+async def main():
+    srv = await asyncio.start_server(h, "10.0.0.1", 9000, backlog=4096)
+    asyncio.get_running_loop().create_task(watchdog())
+    async with srv: await srv.serve_forever()
+asyncio.run(main())
+PY
+ip route add default via 192.168.10.1 dev tap0 2>/dev/null || ip route replace default via 192.168.10.1 dev tap0
+
+wait_for "ROUTER READY" 600 || { echo "FAIL router did not boot"; console | tail -30; exit 1; }
+ok "router firmware booted"
+console | grep -a -E "crypto:|outbound|wan:|lan:" | sed 's/^/    /'
+wait_for "time: synchronised" 300 && ok "clock set by SNTP" || bad "no NTP time"
+
+C="curl -s --connect-timeout 120 -m 1800"
+# UDP: datagrams to 10.0.0.1:5353 (echo) after resolving a name through the router's DNS relay
+# (the rules route UDP by that name); checks data and the reply's source.
+udp() {
+    python3 - "$@" <<'PY'
+import os, random, socket, struct, sys
+name, n = sys.argv[1], int(sys.argv[2])
+d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); d.settimeout(120)
+q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00\x00\x01\x00\x01"
+d.sendto(q, ("192.168.10.1", 53)); ip = socket.inet_ntoa(d.recvfrom(512)[0][-4:])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(120)
+ok = 0
+for i in range(n):
+    m = os.urandom(random.randint(1, 1400))
+    s.sendto(m, (ip, 5353))
+    try:
+        r, a = s.recvfrom(4096)
+        ok += r == m and a == (ip, 5353)
+    except socket.timeout: pass
+print(ok)
+PY
+}
+nat_tests() {
+    # DIRECT by NAT: the name is resolved through the router (it learns address -> name), its rule
+    # is DIRECT: the connection is forwarded at the IP level, not terminated by the proxy.
+    ip=$(python3 -c "import socket; d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); d.settimeout(120); \
+d.sendto(b'\x12\x35\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02dl\x03nat\x04test\x00\x00\x01\x00\x01', ('192.168.10.1', 53)); \
+print(socket.inet_ntoa(d.recvfrom(512)[0][-4:]))" 2>&1)
+    case "$ip" in 10.0.0.3) ;; *) bad "dl.nat.test resolved to '$ip'"; return;; esac
+    $C -o $W/blob.nat http://$ip/blob -H "Host: dl.nat.test"; cmp -s www/blob $W/blob.nat && ok "${MB} MB download DIRECT by NAT ($ip) intact" || bad "nat download ($ip)"
+    r=$($C -X POST --data-binary @www/blob http://$ip/upload -H "Host: dl.nat.test")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload DIRECT by NAT (md5 verified)" || bad "nat upload: '$r'"
+    sleep 3
+    console | grep -aq "perf: dl.nat.test DIRECT-NAT" && ok "DIRECT by NAT: not through the proxy (perf: DIRECT-NAT)" || bad "no DIRECT-NAT flow"
+}
+if [ "$ONLY" = nat ]; then nat_tests; fi
+if [ "$ONLY" != conc ] && [ "$ONLY" != nat ]; then
+# Clock-dependent protocols first (the simulated clock runs far slower than the servers' clocks).
+r=$($C http://203.0.113.20/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via VMess (AEAD, chacha20-poly1305) -> sing-box" || bad "vmess: '$r'"
+r=$($C http://203.0.113.21/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks 2022 (blake3-chacha20) -> ssserver" || bad "ss2022: '$r'"
+r=$(udp a.udp-vm.test 10); [ "$r" = 10 ] && ok "UDP via VMess (over its TCP stream): 10/10 echoed" || bad "udp vmess: $r/10"
+r=$(udp a.udp-ss22.test 10); [ "$r" = 10 ] && ok "UDP via Shadowsocks 2022: 10/10 echoed" || bad "udp ss2022: $r/10"
+$C -o $W/blob.vm http://203.0.113.20/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vm && ok "${MB} MB download through VMess intact" || bad "vmess download"
+$C -o $W/blob.vmaes http://203.0.113.25/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vmaes && ok "${MB} MB download through VMess aes-128-gcm (AES-GCM engine) intact" || bad "vmess aes download"
+$C -o $W/blob.ssaes http://203.0.113.24/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.ssaes && ok "${MB} MB download through Shadowsocks aes-256-gcm (AES-GCM engine) intact" || bad "ss aes download"
+r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1")
+[ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Shadowsocks aes-256-gcm (md5 verified)" || bad "ss aes upload: '$r'"
+r=$($C http://203.0.113.22/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via SOCKS5 (user/password) -> sing-box" || bad "socks5: '$r'"
+r=$($C http://203.0.113.23/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via HTTP CONNECT -> sing-box" || bad "http: '$r'"
+r=$(udp a.udp-ss.test 10); [ "$r" = 10 ] && ok "UDP via Shadowsocks (AEAD): 10/10 echoed" || bad "udp ss: $r/10"
+r=$(udp direct.test 10); [ "$r" = 10 ] && ok "UDP DIRECT (NAT): 10/10 echoed" || bad "udp direct: $r/10"
+
+ping -c 1 -W 60 192.168.10.1 > /dev/null && ok "ping router LAN address" || bad "ping router"
+ping -c 2 -W 60 10.0.0.1 > /dev/null && ok "ping a WAN host through the router (ICMP echo NAT)" || bad "ping through NAT"
+# Another IP protocol (253, experimental) through the generic NAT: the WAN host answers the
+# source it sees (the router's WAN address), the reply must reach the LAN host.
+W_ python3 -c "
+import socket; s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 253); s.settimeout(300)
+d, a = s.recvfrom(2048); s.sendto(b'pong:' + a[0].encode(), (a[0], 0))" > /dev/null 2>&1 &
+sleep 1
+r=$(python3 -c "
+import socket; s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 253); s.settimeout(300)
+s.sendto(b'ping', ('10.0.0.1', 0)); d, a = s.recvfrom(2048); print(a[0], d[(d[0] & 15) * 4:].decode())" 2>&1)
+[ "$r" = "10.0.0.1 pong:10.0.0.2" ] && ok "other IP protocol (253) through the NAT (VPN passthrough)" || bad "IP proto NAT: '$r'"
+r=$($C http://203.0.113.10/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP intercepted -> sniffed Host -> Shadowsocks -> ssserver (any dst IP)" || bad "proxied HTTP: '$r'"
+r=$($C http://10.0.0.1/hello.txt -H "Host: x"); [ "$r" = hello ] && ok "IP-CIDR rule -> DIRECT" || bad "direct: '$r'"
+$C http://198.51.100.7/hello.txt -H "Host: ads.blocked.test" > /dev/null && bad "REJECT not applied" || ok "DOMAIN-SUFFIX rule -> REJECT"
+r=$(python3 -c "
+import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(120)
+s.sendto(bytes.fromhex('abcd01000001000000000000076578616d706c6503636f6d0000010001'), ('8.8.8.8', 53))
+d, a = s.recvfrom(512); print(a[0], d[:2].hex(), socket.inet_ntoa(d[-4:]))" 2>&1)
+[ "$r" = "8.8.8.8 abcd 10.0.0.1" ] && ok "DNS to 8.8.8.8 hijacked + relayed (answer from 8.8.8.8, id kept)" || bad "dns: $r"
+$C -o $W/blob.out http://203.0.113.10/blob -H "Host: 10.0.0.1"
+cmp -s www/blob $W/blob.out && ok "${MB} MB download through Shadowsocks intact" || bad "download corrupted ($(stat -c %s $W/blob.out 2>/dev/null))"
+r=$($C -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1")
+[ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Shadowsocks (md5 verified by the server)" || bad "upload: '$r'"
+$C -o $W/blob.direct http://10.0.0.1/blob; cmp -s www/blob $W/blob.direct && ok "${MB} MB download DIRECT intact" || bad "direct download"
+nat_tests
+pids=""; for i in 1 2 3 4 5 6; do $C http://203.0.113.$i/hello.txt -H "Host: 10.0.0.1" > $W/par$i & pids="$pids $!"; done
+wait $pids
+n=$(cat $W/par* | grep -c hello); [ "$n" = 6 ] && ok "6 parallel proxied connections" || bad "parallel $n/6"
+
+# Rule database in SPI flash, control API, run-time changes.
+API="http://192.168.10.1:9090"; AUTH="Authorization: Bearer i9-api-secret"
+A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
+r=$(curl -s -m 600 -o /dev/null -w '%{http_code}' $API/version); [ "$r" = 401 ] && ok "control API refuses requests without the secret" || bad "api auth: $r"
+r=$(A $API/proxies); echo "$r" | grep -q '"SEL":{"name":"SEL","type":"Selector","now":"ss1"' && ok "API: proxies + select group (now ss1)" || bad "api proxies: $r"
+r=$(A $API/ruledb); echo "$r" | grep -q '"geoip:test"' && ok "API: rule database sections from SPI flash" || bad "api ruledb: $r"
+$C http://203.0.113.40/hello.txt -H "Host: x.rs-blocked.test" > /dev/null && bad "RULE-SET not applied" || ok "RULE-SET (domain set in the flash rule database) -> REJECT"
+$C http://198.51.100.20/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "GEOIP not applied" || ok "GEOIP (IP ranges in the flash rule database) -> REJECT"
+r=$($C http://203.0.113.30/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "select group -> ss1" || bad "group ss1: '$r'"
+r=$(A -X PUT -d '{"name":"REJECT"}' -o /dev/null -w '%{http_code}' $API/proxies/SEL)
+$C http://203.0.113.30/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "group switch not applied" || ok "group switched to REJECT at run time (PUT /proxies/SEL: $r)"
+A -X PUT -d '{"name":"ss1"}' $API/proxies/SEL
+r=$($C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "before reload: 203.0.113.42 -> MATCH ss1" || bad "pre-reload: '$r'"
+A $API/configs/raw > $W/cfg.yaml
+sed 's/^rules:$/rules:\n  - IP-CIDR,203.0.113.42\/32,REJECT/' $W/cfg.yaml > $W/cfg2.yaml
+r=$(A -X PUT --data-binary @$W/cfg2.yaml $API/configs); echo "    PUT /configs -> $r"
+echo "$r" | grep -q '"saved":true' && ok "configuration replaced through the API and written to SPI flash (erase + program + verify)" || bad "reload: $r"
+$C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "new rule not applied" || ok "new rule applies to new connections right away"
+r=$(A $API/configs); echo "$r" | grep -q '"generation":2' && ok "API: configuration generation 2" || bad "configs: $r"
+r=$(A -o /dev/null -w '%{http_code}' -X DELETE $API/connections); [ "$r" = 204 ] && ok "API: close all connections" || bad "delete connections: $r"
+fi
+
+# Concurrency: CONNS connections through Shadowsocks, all open at once (the server answers only
+# when every one of them has arrived). Simulation only: the hosts' TCP timers run in real time
+# against a SoC ~1000x slower, so their retransmissions would flood its MACs: open 2 at a time,
+# retry SYNs longer, and keep the minimum RTO at 2 s on both sides.
+if [ "$CONNS" -gt 0 ]; then
+    sysctl -qw net.ipv4.tcp_syn_retries=12 2>/dev/null
+    ip route replace default via 192.168.10.1 dev tap0 rto_min 2s
+    W_ ip route replace 10.0.0.0/24 dev tap1 rto_min 2s
+    r=$(python3 - "$CONNS" <<'PY'
+import asyncio, resource, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (65536, 65536))
+N = int(sys.argv[1])
+sem = asyncio.Semaphore(2)      # Handshakes in progress (the simulated router is ~1000x slower).
+async def one(i):
+    async with sem:
+        r, w = await asyncio.wait_for(asyncio.open_connection("203.0.113.50", 9000), 1800)
+        w.write(b"GET /hold HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n"); await w.drain()
+    d = await asyncio.wait_for(r.read(), 7200)
+    w.close()
+    return int(d.split(b"\r\n\r\n", 1)[1]) if b"\r\n\r\n" in d else 0
+async def main():
+    res = await asyncio.gather(*[one(i) for i in range(N)], return_exceptions=True)
+    ok = [x for x in res if isinstance(x, int) and x > 0]
+    bad = {}
+    for x in res:
+        if not (isinstance(x, int) and x > 0):
+            k = type(x).__name__ if isinstance(x, BaseException) else "answer %r" % x
+            bad[k] = bad.get(k, 0) + 1
+    if bad: print("    concurrency: not answered:", bad, file=sys.stderr)
+    print(len(ok), max(ok) if ok else 0)
+asyncio.run(main())
+PY
+)
+    set -- $r
+    [ "${1:-0}" = "$CONNS" ] && [ "${2:-0}" = "$CONNS" ] && ok "$CONNS concurrent proxied connections (all open at the same time at the server)" \
+        || { bad "concurrency: ${1:-0}/$CONNS answered, server peak ${2:-0}"
+             grep -a "hold:" $W/hold.log | sed 's/^/    /' | sort | uniq -c | head -5; }
+fi
+sleep 5
+echo "---- firmware perf (cycles -> 100 MHz SoC)"
+console | grep -a "perf:" | while read -r _ host ob _ up _ _ down _ _ kc _; do
+    awk -v h="$host" -v o="$ob" -v u="$up" -v d="$down" -v k="$kc" 'BEGIN {
+        b = (u > d ? u : d); s = k * 1000 / 100e6;
+        printf "    %-10s %-7s %8d B in %7.1f ms @100MHz -> %6.1f Mbit/s\n", h, o, b, s * 1000, b * 8 / s / 1e6 }'
+done
+console | grep -a "stat:\|proxy:\|proxy ends:\|udp:\|memguard" | tail -5 | sed 's/^/    /'
+echo "---- connection errors"; console | grep -a "failed\|error\|unresolved\|TRAP" | sort | uniq -c | head
+grep -ih "error\|failed" $W/ss.log $W/ss22.log $W/ssaes.log $W/sb.log $W/hold.log | head -5
+[ -f $W/gdb.log ] && { echo "---- gdb"; grep -a -A25 "signal\|SIG" $W/gdb.log | head -40; }
+cp $W/console.log /out/console.log 2>/dev/null
+[ $fail = 0 ] && echo "RESULT: ALL PASS" || { echo "RESULT: FAIL"; console | tail -20; }
+exit $fail

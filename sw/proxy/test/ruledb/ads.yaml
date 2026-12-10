@@ -1,0 +1,5 @@
+payload:
+  - "+.rs-blocked.test"
+  - DOMAIN,exact.rs.test
+  - IP-CIDR,192.0.2.0/24
+  - "203.0.113.64/26"

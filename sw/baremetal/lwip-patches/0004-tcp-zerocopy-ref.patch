@@ -1,0 +1,111 @@
+diff -ruN lwa/core/tcp_out.c lwb/core/tcp_out.c
+--- a/src/core/tcp_out.c	2026-12-10 19:09:18.015810563 +0800
++++ b/src/core/tcp_out.c	2026-12-10 19:09:18.099810930 +0800
+@@ -389,9 +389,20 @@
+  * - TCP_WRITE_FLAG_MORE (0x02) for TCP connection, PSH flag will not be set on last segment sent,
+  * @return ERR_OK if enqueued, another err_t on error
+  */
++#ifdef LWIP_TCP_ZEROCOPY_REF
+ err_t
+ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
+ {
++  return tcp_write_ref(pcb, arg, len, apiflags, NULL);
++}
++
++err_t
++tcp_write_ref(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags, struct pbuf *owner)
++#else
++err_t
++tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
++#endif
++{
+   struct pbuf *concat_p = NULL;
+   struct tcp_seg *last_unsent = NULL, *seg = NULL, *prev_seg = NULL, *queue = NULL;
+   u16_t pos = 0; /* position in 'arg' data */
+@@ -559,18 +570,31 @@
+         /* If the last unsent pbuf is of type PBUF_ROM, try to extend it. */
+         struct pbuf *p;
+         for (p = last_unsent->p; p->next != NULL; p = p->next);
+-        if (((p->type_internal & (PBUF_TYPE_FLAG_STRUCT_DATA_CONTIGUOUS | PBUF_TYPE_FLAG_DATA_VOLATILE)) == 0) &&
++        if (
++#ifdef LWIP_TCP_ZEROCOPY_REF
++            (owner == NULL) &&
++#endif
++            ((p->type_internal & (PBUF_TYPE_FLAG_STRUCT_DATA_CONTIGUOUS | PBUF_TYPE_FLAG_DATA_VOLATILE)) == 0) &&
+             (const u8_t *)p->payload + p->len == (const u8_t *)arg) {
+           LWIP_ASSERT("tcp_write: ROM pbufs cannot be oversized", pos == 0);
+           extendlen = seglen;
+         } else {
+-          if ((concat_p = pbuf_alloc(PBUF_RAW, seglen, PBUF_ROM)) == NULL) {
+-            LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS,
+-                        ("tcp_write: could not allocate memory for zero-copy pbuf\n"));
+-            goto memerr;
++#ifdef LWIP_TCP_ZEROCOPY_REF
++          if (owner != NULL) {
++            if ((concat_p = i9_pbuf_slice(owner, (const u8_t *)arg + pos, seglen)) == NULL) {
++              goto memerr;
++            }
++          } else
++#endif
++          {
++            if ((concat_p = pbuf_alloc(PBUF_RAW, seglen, PBUF_ROM)) == NULL) {
++              LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS,
++                          ("tcp_write: could not allocate memory for zero-copy pbuf\n"));
++              goto memerr;
++            }
++            /* reference the non-volatile payload data */
++            ((struct pbuf_rom *)concat_p)->payload = (const u8_t *)arg + pos;
+           }
+-          /* reference the non-volatile payload data */
+-          ((struct pbuf_rom *)concat_p)->payload = (const u8_t *)arg + pos;
+           queuelen += pbuf_clen(concat_p);
+         }
+ #if TCP_CHECKSUM_ON_COPY
+@@ -627,9 +651,20 @@
+ #if TCP_OVERSIZE
+       LWIP_ASSERT("oversize == 0", oversize == 0);
+ #endif /* TCP_OVERSIZE */
+-      if ((p2 = pbuf_alloc(PBUF_TRANSPORT, seglen, PBUF_ROM)) == NULL) {
+-        LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("tcp_write: could not allocate memory for zero-copy pbuf\n"));
+-        goto memerr;
++#ifdef LWIP_TCP_ZEROCOPY_REF
++      if (owner != NULL) {
++        if ((p2 = i9_pbuf_slice(owner, (const u8_t *)arg + pos, seglen)) == NULL) {
++          goto memerr;
++        }
++      } else
++#endif
++      {
++        if ((p2 = pbuf_alloc(PBUF_TRANSPORT, seglen, PBUF_ROM)) == NULL) {
++          LWIP_DEBUGF(TCP_OUTPUT_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("tcp_write: could not allocate memory for zero-copy pbuf\n"));
++          goto memerr;
++        }
++        /* reference the non-volatile payload data */
++        ((struct pbuf_rom *)p2)->payload = (const u8_t *)arg + pos;
+       }
+ #if TCP_CHECKSUM_ON_COPY
+       /* calculate the checksum of nocopy-data */
+@@ -639,8 +674,6 @@
+         chksum = SWAP_BYTES_IN_WORD(chksum);
+       }
+ #endif /* TCP_CHECKSUM_ON_COPY */
+-      /* reference the non-volatile payload data */
+-      ((struct pbuf_rom *)p2)->payload = (const u8_t *)arg + pos;
+ 
+       /* Second, allocate a pbuf for the headers. */
+       if ((p = pbuf_alloc(PBUF_TRANSPORT, optlen, PBUF_RAM)) == NULL) {
+diff -ruN lwa/include/lwip/tcp.h lwb/include/lwip/tcp.h
+--- a/src/include/lwip/tcp.h	2026-12-10 19:09:17.971810370 +0800
++++ b/src/include/lwip/tcp.h	2026-12-10 19:09:18.099810930 +0800
+@@ -472,6 +472,11 @@
+ 
+ err_t            tcp_write   (struct tcp_pcb *pcb, const void *dataptr, u16_t len,
+                               u8_t apiflags);
++#ifdef LWIP_TCP_ZEROCOPY_REF
++err_t            tcp_write_ref(struct tcp_pcb *pcb, const void *dataptr, u16_t len,
++                              u8_t apiflags, struct pbuf *owner);
++struct pbuf     *i9_pbuf_slice(struct pbuf *owner, const void *ptr, u16_t len);
++#endif
+ 
+ void             tcp_setprio (struct tcp_pcb *pcb, u8_t prio);
+ 

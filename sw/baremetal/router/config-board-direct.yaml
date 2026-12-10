@@ -1,0 +1,6 @@
+#i9cfg  (first line marks a valid configuration in SPI flash)
+# Board bring-up without a proxy server: WAN by DHCP, everything DIRECT. With no domain rule, TCP
+# goes by NAT from the SYN (hardware fast path once established); UDP / ping by NAT.
+redir-port: 7892
+rules:
+  - MATCH,DIRECT

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Quick router status overview.
+. /etc/router.conf
+echo "== Interfaces"
+ip -br addr 2>/dev/null || ip addr
+echo "== Routes"
+ip route
+echo "== Router DNS (from WAN)"
+cat /tmp/resolv.conf 2>/dev/null
+echo "== DHCP leases (LAN)"
+[ -f /var/run/udhcpd.pid ] && kill -USR1 "$(cat /var/run/udhcpd.pid)" 2>/dev/null && sleep 1
+dumpleases -f /var/run/udhcpd.leases 2>/dev/null
+echo "== Connections tracked: $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null) / $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"
+echo "== Traffic"
+for i in "$LAN_IF" "$WAN_IF"; do
+    s=/sys/class/net/$i/statistics
+    echo "$i: rx $(cat $s/rx_bytes) B / $(cat $s/rx_packets) pkts ($(cat $s/rx_dropped) dropped), tx $(cat $s/tx_bytes) B / $(cat $s/tx_packets) pkts"
+done
+echo "== Memory"
+free

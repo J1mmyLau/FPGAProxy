@@ -1,0 +1,155 @@
+diff -ruN lwa/src/core/tcp.c lwb/src/core/tcp.c
+--- lwa/src/core/tcp.c	2026-12-10 11:03:24.904461892 +0800
++++ lwb/src/core/tcp.c	2026-12-10 11:03:24.964461663 +0800
+@@ -213,9 +213,69 @@
+ #if LWIP_TCP_PCB_NUM_EXT_ARGS
+   tcp_ext_arg_invoke_callbacks_destroyed(pcb->ext_args);
+ #endif
++#if LWIP_TCP_PCB_HASH
++  tcp_hash_del(pcb);
++#endif
+   memp_free(MEMP_TCP_PCB, pcb);
+ }
+ 
++#if LWIP_TCP_PCB_HASH
++#define TCP_HASH_SIZE 4096
++static struct tcp_pcb *tcp_hash[TCP_HASH_SIZE];
++
++static u16_t
++tcp_hash_index(u16_t rport, u16_t lport, const ip_addr_t *rip, const ip_addr_t *lip)
++{
++  u32_t h = ip4_addr_get_u32(ip_2_ip4(rip)) * 0x9e3779b1UL;
++  h ^= ip4_addr_get_u32(ip_2_ip4(lip)) ^ ((((u32_t)rport << 16) | lport) * 0x85ebca6bUL);
++  h ^= h >> 15;
++  h *= 0x2c1b3c6dUL;
++  h ^= h >> 12;
++  return (u16_t)(h & (TCP_HASH_SIZE - 1));
++}
++
++void
++tcp_hash_add(struct tcp_pcb *pcb)
++{
++  tcp_hash_del(pcb);
++  pcb->hidx = tcp_hash_index(pcb->remote_port, pcb->local_port, &pcb->remote_ip, &pcb->local_ip);
++  pcb->hnext = tcp_hash[pcb->hidx];
++  tcp_hash[pcb->hidx] = pcb;
++  pcb->hashed = 1;
++}
++
++void
++tcp_hash_del(struct tcp_pcb *pcb)
++{
++  struct tcp_pcb **pp;
++  if (!pcb->hashed) {
++    return;
++  }
++  for (pp = &tcp_hash[pcb->hidx]; *pp != NULL; pp = &(*pp)->hnext) {
++    if (*pp == pcb) {
++      *pp = pcb->hnext;
++      break;
++    }
++  }
++  pcb->hashed = 0;
++}
++
++struct tcp_pcb *
++tcp_hash_lookup(u16_t rport, u16_t lport, const ip_addr_t *rip, const ip_addr_t *lip, u8_t netif_idx)
++{
++  struct tcp_pcb *pcb;
++  for (pcb = tcp_hash[tcp_hash_index(rport, lport, rip, lip)]; pcb != NULL; pcb = pcb->hnext) {
++    if (pcb->state != CLOSED && pcb->state != LISTEN &&
++        pcb->remote_port == rport && pcb->local_port == lport &&
++        ip_addr_eq(&pcb->remote_ip, rip) && ip_addr_eq(&pcb->local_ip, lip) &&
++        (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == netif_idx)) {
++      return pcb;
++    }
++  }
++  return NULL;
++}
++#endif /* LWIP_TCP_PCB_HASH */
++
+ /** Free a tcp listen pcb */
+ static void
+ tcp_free_listen(struct tcp_pcb *pcb)
+diff -ruN lwa/src/core/tcp_in.c lwb/src/core/tcp_in.c
+--- lwa/src/core/tcp_in.c	2026-12-10 11:03:24.944461739 +0800
++++ lwb/src/core/tcp_in.c	2026-12-10 11:03:24.964461663 +0800
+@@ -247,6 +247,18 @@
+      for an active connection. */
+   prev = NULL;
+ 
++#if LWIP_TCP_PCB_HASH
++  /* Connection index: active and TIME-WAIT connections, no list walk (a miss: new connection). */
++  pcb = tcp_hash_lookup(tcphdr->src, tcphdr->dest, ip_current_src_addr(), ip_current_dest_addr(),
++                        netif_get_index(ip_data.current_input_netif));
++  if (pcb != NULL && pcb->state == TIME_WAIT) {
++    LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
++    tcp_timewait_input(pcb);
++    pbuf_free(p);
++    return;
++  }
++  if (0)
++#endif /* LWIP_TCP_PCB_HASH */
+   for (pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+     LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
+     LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
+@@ -283,6 +295,7 @@
+   if (pcb == NULL) {
+     /* If it did not go to an active connection, we check the connections
+        in the TIME-WAIT state. */
++#if !LWIP_TCP_PCB_HASH
+     for (pcb = tcp_tw_pcbs; pcb != NULL; pcb = pcb->next) {
+       LWIP_ASSERT("tcp_input: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+ 
+@@ -311,6 +324,7 @@
+         return;
+       }
+     }
++#endif /* !LWIP_TCP_PCB_HASH */
+ 
+     /* Finally, if we still did not get a match, we check all PCBs that
+        are LISTENing for incoming connections. */
+diff -ruN lwa/src/include/lwip/priv/tcp_priv.h lwb/src/include/lwip/priv/tcp_priv.h
+--- lwa/src/include/lwip/priv/tcp_priv.h	2026-12-10 11:03:24.808462257 +0800
++++ lwb/src/include/lwip/priv/tcp_priv.h	2026-12-10 11:03:24.964461663 +0800
+@@ -414,9 +414,23 @@
+ 
+ #endif /* LWIP_DEBUG */
+ 
++#if LWIP_TCP_PCB_HASH
++/* Index of the connections (active and TIME-WAIT pcbs) by address/port 4-tuple: tcp_input finds a
++ * connection without walking the lists, and a miss means a new connection. A pcb is added when it
++ * becomes active and removed when freed; lookups skip CLOSED pcbs. */
++void tcp_hash_add(struct tcp_pcb *pcb);
++void tcp_hash_del(struct tcp_pcb *pcb);
++struct tcp_pcb *tcp_hash_lookup(u16_t rport, u16_t lport, const ip_addr_t *rip, const ip_addr_t *lip,
++                                u8_t netif_idx);
++#define TCP_HASH_ADD(npcb) tcp_hash_add(npcb)
++#else
++#define TCP_HASH_ADD(npcb)
++#endif /* LWIP_TCP_PCB_HASH */
++
+ #define TCP_REG_ACTIVE(npcb)                       \
+   do {                                             \
+     TCP_REG(&tcp_active_pcbs, npcb);               \
++    TCP_HASH_ADD(npcb);                            \
+     tcp_active_pcbs_changed = 1;                   \
+   } while (0)
+ 
+diff -ruN lwa/src/include/lwip/tcp.h lwb/src/include/lwip/tcp.h
+--- lwa/src/include/lwip/tcp.h	2026-12-10 11:03:24.848462104 +0800
++++ lwb/src/include/lwip/tcp.h	2026-12-10 11:03:24.964461663 +0800
+@@ -245,6 +245,13 @@
+ /** protocol specific PCB members */
+   TCP_PCB_COMMON(struct tcp_pcb);
+ 
++#if LWIP_TCP_PCB_HASH
++  /* connection index (tcp.c): chain link, bucket, member flag */
++  struct tcp_pcb *hnext;
++  u16_t hidx;
++  u8_t hashed;
++#endif /* LWIP_TCP_PCB_HASH */
++
+   /* ports are in host byte order */
+   u16_t remote_port;
+ 

@@ -1,0 +1,110 @@
+#!/bin/sh
+# i9plus router: LAN/WAN interfaces, IPv4 forwarding, nftables NAT/firewall, LAN DHCP (udhcpd).
+
+CONF=/etc/router.conf
+RUN=/var/run
+. "$CONF"
+
+log() { echo "router: $*"; logger -t router "$*" 2>/dev/null; }
+
+gen_nftables() {
+    if [ "$FLOW_OFFLOAD" = "1" ]; then
+        flow='meta l4proto { tcp, udp } flow add @fastpath'
+    else
+        flow='# flow offload disabled'
+    fi
+    if [ "$SSH_FROM_WAN" = "1" ]; then
+        ssh='iifname "'"$WAN_IF"'" tcp dport 22 accept'
+    else
+        ssh='# ssh from wan disabled'
+    fi
+    sed -e "s|@LAN_IF@|$LAN_IF|g" -e "s|@WAN_IF@|$WAN_IF|g" \
+        -e "s|@FLOW_OFFLOAD_RULE@|$flow|" -e "s|@SSH_WAN_RULE@|$ssh|" \
+        /etc/nftables.conf.in > "$RUN/nftables.conf"
+}
+
+gen_udhcpd() {
+    {
+        echo "# Generated from $CONF"
+        echo "interface $LAN_IF"
+        echo "start $DHCP_START"
+        echo "end $DHCP_END"
+        echo "max_leases 100"
+        echo "lease_file $RUN/udhcpd.leases"
+        echo "pidfile $RUN/udhcpd.pid"
+        echo "auto_time 300"
+        echo "opt router $LAN_ADDR"
+        echo "opt subnet $(prefix2mask "$LAN_PREFIX")"
+        echo "opt lease $DHCP_LEASE"
+        for ns in $LAN_DNS; do echo "opt dns $ns"; done
+    } > "$RUN/udhcpd.conf"
+}
+
+prefix2mask() {
+    p=$1; m=""
+    for i in 1 2 3 4; do
+        if [ "$p" -ge 8 ]; then o=255; p=$((p-8)); else o=$(( (256 - (1 << (8-p))) & 255 )); p=0; fi
+        m="$m${m:+.}$o"
+    done
+    echo "$m"
+}
+
+start_wan() {
+    ip link set dev "$WAN_IF" up
+    case "$WAN_PROTO" in
+        static)
+            ip -4 addr add "$WAN_ADDR" dev "$WAN_IF"
+            ip -4 route replace default via "$WAN_GW" dev "$WAN_IF"
+            : > /tmp/resolv.conf
+            for ns in $WAN_DNS; do echo "nameserver $ns" >> /tmp/resolv.conf; done
+            /usr/sbin/router-led on
+            ;;
+        *)
+            udhcpc -i "$WAN_IF" -b -S -t 5 -T 3 -A 10 -s /etc/udhcpc.script \
+                -p "$RUN/udhcpc.$WAN_IF.pid" -x hostname:"$(hostname)"
+            ;;
+    esac
+}
+
+start() {
+    log "LAN $LAN_IF $LAN_ADDR/$LAN_PREFIX, WAN $WAN_IF ($WAN_PROTO)"
+    /usr/sbin/router-led off
+
+    ip link set dev lo up
+    ip link set dev "$LAN_IF" down
+    ip link set dev "$LAN_IF" address "$LAN_MAC"
+    ip link set dev "$WAN_IF" down
+    ip link set dev "$WAN_IF" address "$WAN_MAC"
+
+    ip -4 addr flush dev "$LAN_IF"
+    ip -4 addr add "$LAN_ADDR/$LAN_PREFIX" dev "$LAN_IF"
+    ip link set dev "$LAN_IF" up
+
+    # Firewall + NAT before enabling forwarding.
+    gen_nftables
+    nft -f "$RUN/nftables.conf" || log "nftables ruleset failed to load"
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+
+    start_wan
+
+    gen_udhcpd
+    touch "$RUN/udhcpd.leases"
+    udhcpd -S "$RUN/udhcpd.conf"
+}
+
+stop() {
+    [ -f "$RUN/udhcpd.pid" ] && kill "$(cat "$RUN/udhcpd.pid")" 2>/dev/null
+    [ -f "$RUN/udhcpc.$WAN_IF.pid" ] && kill "$(cat "$RUN/udhcpc.$WAN_IF.pid")" 2>/dev/null
+    rm -f "$RUN/udhcpd.pid" "$RUN/udhcpc.$WAN_IF.pid"
+    echo 0 > /proc/sys/net/ipv4/ip_forward
+    nft flush ruleset 2>/dev/null
+    ip -4 addr flush dev "$WAN_IF" 2>/dev/null
+    /usr/sbin/router-led off
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; sleep 1; start ;;
+    *)       echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

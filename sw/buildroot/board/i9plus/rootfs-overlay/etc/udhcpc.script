@@ -1,0 +1,36 @@
+#!/bin/sh
+# udhcpc hook for the WAN interface: configure address/route, set the router's own resolvers
+# and reflect the WAN state on the board LED.
+
+wan_led() {
+    [ -x /usr/sbin/router-led ] && /usr/sbin/router-led "$1"
+}
+
+case "$1" in
+    deconfig)
+        ip -4 addr flush dev "$interface"
+        ip link set dev "$interface" up
+        wan_led off
+        ;;
+    bound|renew)
+        ip -4 addr flush dev "$interface"
+        ip -4 addr add "$ip/${mask:-24}" ${broadcast:+broadcast $broadcast} dev "$interface"
+        if [ -n "$router" ]; then
+            ip -4 route del default 2>/dev/null
+            for gw in $router; do
+                ip -4 route add default via "$gw" dev "$interface" && break
+            done
+        fi
+        if [ -n "$dns" ]; then
+            : > /tmp/resolv.conf.new
+            for ns in $dns; do echo "nameserver $ns" >> /tmp/resolv.conf.new; done
+            mv /tmp/resolv.conf.new /tmp/resolv.conf
+        fi
+        logger -t udhcpc "WAN $interface: $ip/$mask gw $router dns $dns"
+        wan_led on
+        ;;
+    leasefail|nak)
+        wan_led off
+        ;;
+esac
+exit 0

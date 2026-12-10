@@ -1,0 +1,13 @@
+#!/bin/sh
+# Board LED (D2): "on" = WAN up, "off" = WAN down. Until the first write the LiteX LedChaser
+# blinks on its own (= booting). The register address comes from the device tree node
+# "gpio@<addr>" (compatible "litex,gpio") generated from the SoC build.
+node=$(grep -l "litex,gpio" /proc/device-tree/soc/*/compatible 2>/dev/null | head -n 1)
+[ -n "$node" ] || exit 0
+node=${node%/compatible}
+addr=0x${node##*@}
+case "$1" in
+    on)  devmem "$addr" 32 1 ;;
+    off) devmem "$addr" 32 0 ;;
+    *)   echo "usage: $0 on|off" >&2; exit 1 ;;
+esac

@@ -1,0 +1,22 @@
+# Trim / extend the Buildroot default BusyBox for a headless router.
+CONFIG_FEATURE_IPC_SYSLOG=y
+CONFIG_FEATURE_IPC_SYSLOG_BUFFER_SIZE=16
+CONFIG_LOGREAD=y
+CONFIG_FEATURE_LOGREAD_REDUCED_LOCKING=y
+CONFIG_DEVMEM=y
+CONFIG_UDHCPC=y
+CONFIG_UDHCPD=y
+CONFIG_DUMPLEASES=y
+# CONFIG_DHCPRELAY is not set
+# CONFIG_DNSD is not set
+# CONFIG_FDISK is not set
+# CONFIG_MKFS_EXT2 is not set
+# CONFIG_MKFS_VFAT is not set
+# CONFIG_FSCK is not set
+# CONFIG_SWAPON is not set
+# CONFIG_SWAPOFF is not set
+# CONFIG_LOSETUP is not set
+# CONFIG_HDPARM is not set
+# CONFIG_FBSET is not set
+# CONFIG_LSUSB is not set
+# CONFIG_LSPCI is not set

@@ -1,0 +1,100 @@
+# Linux 6.12 configuration fragment for the i9plus router SoC, applied on top of allnoconfig
+# (sw/buildroot/board/i9plus/gen-linux-config.sh turns it into linux.config).
+# Goal: smallest kernel that runs a NAT router in 8 MB of RAM.
+
+# --- General / size -------------------------------------------------------------------------------
+CONFIG_LOCALVERSION="-i9router"
+CONFIG_DEFAULT_HOSTNAME="i9router"
+CONFIG_EXPERT=y
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+CONFIG_MULTIUSER=y
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_TIMERS=y
+CONFIG_PRINTK=y
+CONFIG_PRINTK_TIME=y
+CONFIG_LOG_BUF_SHIFT=14
+CONFIG_BUG=y
+CONFIG_FUTEX=y
+CONFIG_EPOLL=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_EVENTFD=y
+CONFIG_SHMEM=y
+CONFIG_NO_HZ_IDLE=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_HZ_100=y
+CONFIG_PREEMPT_NONE=y
+CONFIG_SLUB_TINY=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_XZ=y
+CONFIG_INITRAMFS_SOURCE="rootfs.cpio"
+CONFIG_INITRAMFS_COMPRESSION_XZ=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_PROC_FS=y
+CONFIG_PROC_SYSCTL=y
+CONFIG_SYSFS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_UNIX98_PTYS=y
+CONFIG_DEVMEM=y
+
+# --- RISC-V / VexRiscv-SMP SoC --------------------------------------------------------------------
+CONFIG_NONPORTABLE=y
+CONFIG_ARCH_RV32I=y
+CONFIG_MMU=y
+CONFIG_RISCV_ISA_C=y
+# CONFIG_FPU is not set
+# CONFIG_SMP is not set
+# CONFIG_RISCV_ISA_V is not set
+# CONFIG_RISCV_ISA_ZAWRS is not set
+# CONFIG_RISCV_ISA_ZBA is not set
+# CONFIG_RISCV_ISA_ZBB is not set
+# CONFIG_RISCV_ISA_ZBC is not set
+# CONFIG_RISCV_ISA_ZICBOM is not set
+# CONFIG_RISCV_ISA_ZICBOZ is not set
+# CONFIG_EFI is not set
+CONFIG_RISCV_ISA_FALLBACK=y
+# VexRiscv traps on misaligned accesses and OpenSBI delegates those traps to S-mode.
+CONFIG_RISCV_EMULATED_UNALIGNED_ACCESS=y
+CONFIG_SIFIVE_PLIC=y
+CONFIG_RISCV_TIMER=y
+CONFIG_SERIAL_EARLYCON=y
+CONFIG_TTY=y
+CONFIG_SERIAL_LITEUART=y
+CONFIG_SERIAL_LITEUART_CONSOLE=y
+CONFIG_SERIAL_LITEUART_MAX_PORTS=1
+CONFIG_LITEX_SOC_CONTROLLER=y
+
+# --- Networking ----------------------------------------------------------------------------------
+CONFIG_NET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_SYN_COOKIES=y
+# CONFIG_IPV6 is not set
+CONFIG_NETDEVICES=y
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_LITEX=y
+CONFIG_LITEX_LITEETH=y
+
+# --- Netfilter: conntrack + NAT + nftables + flowtable fast path ----------------------------------
+# IPv4 only ("ip" family tables): the "inet" family would pull in IPv6 (~300 KB of kernel).
+CONFIG_NETFILTER=y
+CONFIG_NETFILTER_ADVANCED=y
+CONFIG_NETFILTER_INGRESS=y
+CONFIG_NET_INGRESS=y
+CONFIG_NF_CONNTRACK=y
+CONFIG_NF_NAT=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_NETDEV=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_NAT=y
+CONFIG_NFT_MASQ=y
+CONFIG_NFT_REJECT=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NF_FLOW_TABLE=y
+CONFIG_NF_FLOW_TABLE_INET=y
+CONFIG_NFT_FLOW_OFFLOAD=y

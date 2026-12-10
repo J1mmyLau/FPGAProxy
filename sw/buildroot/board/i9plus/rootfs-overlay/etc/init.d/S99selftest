@@ -1,0 +1,38 @@
+#!/bin/sh
+# Self-test, only when the kernel command line contains "i9selftest" (simulation DTB).
+# Expects eth0 (LAN) and eth1 (WAN) to be wired to each other: the router's own WAN DHCP client
+# then gets a lease from the LAN udhcpd through both MACs.
+grep -q i9selftest /proc/cmdline || exit 0
+[ "$1" = "start" ] || exit 0
+. /etc/router.conf
+
+(
+    echo "SELFTEST: waiting for the WAN lease..."
+    i=0
+    while [ $i -lt 120 ]; do
+        ip -4 addr show dev "$WAN_IF" | grep -q "inet " && break
+        sleep 1; i=$((i+1))
+    done
+    echo "SELFTEST: ---- interfaces"
+    ip -4 addr
+    ip route
+    echo "SELFTEST: ---- nftables"
+    nft list tables
+    nft list flowtables 2>/dev/null | grep -E "flowtable|devices"
+    echo "SELFTEST: ---- dhcp leases"
+    kill -USR1 "$(cat /var/run/udhcpd.pid)" 2>/dev/null; sleep 1
+    dumpleases -f /var/run/udhcpd.leases
+    echo "SELFTEST: ---- conntrack / forwarding"
+    cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/netfilter/nf_conntrack_max
+    echo "SELFTEST: ---- counters"
+    for n in "$LAN_IF" "$WAN_IF"; do
+        echo "$n rx=$(cat /sys/class/net/$n/statistics/rx_packets) tx=$(cat /sys/class/net/$n/statistics/tx_packets)"
+    done
+    echo "SELFTEST: ---- memory"
+    free
+    if ip -4 addr show dev "$WAN_IF" | grep -q "inet "; then
+        echo "SELFTEST: RESULT PASS (WAN got a DHCP lease from the LAN side through both MACs)"
+    else
+        echo "SELFTEST: RESULT FAIL (no WAN lease)"
+    fi
+) &

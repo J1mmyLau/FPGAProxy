@@ -1,0 +1,9 @@
+#i9cfg  (first line marks a valid configuration in SPI flash)
+redir-port: 7892
+proxies:
+  - {name: ss1, type: ss, server: 10.0.0.1, port: 8388, cipher: chacha20-ietf-poly1305, password: "i9-test-password"}
+rules:
+  - DOMAIN,direct.test,DIRECT
+  - DOMAIN-SUFFIX,blocked.test,REJECT
+  - IP-CIDR,10.0.0.0/8,DIRECT
+  - MATCH,ss1

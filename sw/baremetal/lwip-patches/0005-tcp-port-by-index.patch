@@ -1,0 +1,61 @@
+diff -ruN a/src/core/tcp.c b/src/core/tcp.c
+--- a/src/core/tcp.c	2026-12-10 19:31:27.285635234 +0800
++++ b/src/core/tcp.c	2026-12-10 19:31:27.297635287 +0800
+@@ -1098,6 +1098,45 @@
+   return tcp_port;
+ }
+ 
++#if LWIP_TCP_PCB_HASH
++/* Local port for a connection of npcb (remote and local addresses set): unique for its address/port
++ * 4-tuple (connection index: active and TIME-WAIT pcbs) and not used by a listening or bound pcb,
++ * instead of unique among all pcbs: tcp_new_port walks every list, thousands of pcbs per connect
++ * with many connections open. */
++static u16_t
++tcp_new_port_for(const struct tcp_pcb *npcb)
++{
++  u32_t n;
++  struct tcp_pcb *pcb;
++
++  for (n = 0; n <= (u32_t)(TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START); n++) {
++    tcp_port++;
++    if (tcp_port == TCP_LOCAL_PORT_RANGE_END) {
++      tcp_port = TCP_LOCAL_PORT_RANGE_START;
++    }
++    for (pcb = tcp_hash[tcp_hash_index(npcb->remote_port, tcp_port, &npcb->remote_ip, &npcb->local_ip)];
++         pcb != NULL; pcb = pcb->hnext) {
++      if (pcb->local_port == tcp_port && pcb->remote_port == npcb->remote_port &&
++          ip_addr_eq(&pcb->remote_ip, &npcb->remote_ip) && ip_addr_eq(&pcb->local_ip, &npcb->local_ip)) {
++        break;
++      }
++    }
++    if (pcb != NULL) {
++      continue;
++    }
++    for (pcb = tcp_listen_pcbs.pcbs; pcb != NULL && pcb->local_port != tcp_port; pcb = pcb->next);
++    if (pcb != NULL) {
++      continue;
++    }
++    for (pcb = tcp_bound_pcbs; pcb != NULL && pcb->local_port != tcp_port; pcb = pcb->next);
++    if (pcb == NULL) {
++      return tcp_port;
++    }
++  }
++  return 0;
++}
++#endif /* LWIP_TCP_PCB_HASH */
++
+ /**
+  * @ingroup tcp_raw
+  * Connects to another host. The function given as the "connected"
+@@ -1178,7 +1217,11 @@
+ 
+   old_local_port = pcb->local_port;
+   if (pcb->local_port == 0) {
++#if LWIP_TCP_PCB_HASH
++    pcb->local_port = tcp_new_port_for(pcb);
++#else
+     pcb->local_port = tcp_new_port();
++#endif
+     if (pcb->local_port == 0) {
+       return ERR_BUF;
+     }

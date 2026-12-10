@@ -1,0 +1,69 @@
+# Colorlight i9plus RISC-V soft router: RV32IMAC (VexRiscv-SMP), 8 MB RAM, musl + BusyBox.
+
+# Architecture: matches the CPU in hw/common.py (no FPU).
+BR2_riscv=y
+BR2_riscv_custom=y
+BR2_RISCV_32=y
+BR2_RISCV_ISA_RVM=y
+BR2_RISCV_ISA_RVA=y
+BR2_RISCV_ISA_RVC=y
+BR2_RISCV_ABI_ILP32=y
+
+# Download mirrors: the Buildroot source cache first (several upstream sites are very slow or
+# unreachable from China), then fast mirrors / upstream sites.
+BR2_PRIMARY_SITE="https://sources.buildroot.net"
+BR2_KERNEL_MIRROR="https://mirror.nju.edu.cn/kernel.org"
+BR2_GNU_MIRROR="https://mirrors.zju.edu.cn/gnu"
+
+# Size first.
+BR2_OPTIMIZE_S=y
+BR2_SHARED_LIBS=y
+
+# Toolchain: Buildroot internal, musl.
+BR2_TOOLCHAIN_BUILDROOT_MUSL=y
+BR2_KERNEL_HEADERS_AS_KERNEL=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_12=y
+
+# System.
+BR2_TARGET_GENERIC_HOSTNAME="i9router"
+BR2_TARGET_GENERIC_ISSUE="Colorlight i9plus RISC-V router"
+BR2_TARGET_GENERIC_ROOT_PASSWD="router"
+BR2_TARGET_GENERIC_GETTY_PORT="ttyLXU0"
+BR2_TARGET_GENERIC_GETTY_BAUDRATE_KEEP=y
+BR2_SYSTEM_DHCP=""
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_I9ROUTER_PATH)/board/i9plus/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_I9ROUTER_PATH)/board/i9plus/post-build.sh"
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_I9ROUTER_PATH)/board/i9plus/patches"
+
+# Kernel: 6.12 LTS, minimal router configuration, rootfs built in (initramfs).
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.121"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_I9ROUTER_PATH)/board/i9plus/linux.config"
+BR2_LINUX_KERNEL_IMAGE=y
+
+# Router userland: BusyBox (udhcpc/udhcpd/ip), nftables, dropbear.
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_I9ROUTER_PATH)/board/i9plus/busybox.fragment"
+BR2_PACKAGE_NFTABLES=y
+BR2_PACKAGE_DROPBEAR=y
+BR2_PACKAGE_DROPBEAR_SMALL=y
+# BR2_PACKAGE_DROPBEAR_CLIENT is not set
+BR2_PACKAGE_DROPBEAR_DISABLE_REVERSEDNS=y
+# BR2_PACKAGE_DROPBEAR_WTMP is not set
+# BR2_PACKAGE_DROPBEAR_LASTLOG is not set
+
+# Root filesystem: cpio embedded in the kernel (XZ compressed by the kernel build).
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_INITRAMFS=y
+# BR2_TARGET_ROOTFS_TAR is not set
+
+# OpenSBI (LiteX VexRiscv platform), at the top of the 8 MB of RAM (see hw/common.py).
+BR2_TARGET_OPENSBI=y
+BR2_TARGET_OPENSBI_CUSTOM_GIT=y
+BR2_TARGET_OPENSBI_CUSTOM_REPO_URL="https://github.com/litex-hub/opensbi.git"
+BR2_TARGET_OPENSBI_CUSTOM_REPO_VERSION="84c6dc17f7d41c5c02760a5533d7268b57369837"
+BR2_TARGET_OPENSBI_PLAT="litex/vexriscv"
+BR2_TARGET_OPENSBI_ADDITIONAL_VARIABLES="FW_TEXT_START=0x40780000 FW_JUMP_ADDR=0x40000000 FW_JUMP_FDT_ADDR=0x40770000 FW_DYNAMIC=n FW_PAYLOAD=n"
+# BR2_TARGET_OPENSBI_INSTALL_DYNAMIC_IMG is not set
+BR2_TARGET_OPENSBI_INSTALL_JUMP_IMG=y
