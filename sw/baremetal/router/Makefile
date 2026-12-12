@@ -17,10 +17,10 @@ LWIP_SRCS = core/init.c core/def.c core/dns.c core/inet_chksum.c core/ip.c core/
             core/ipv4/icmp.c core/ipv4/ip4.c core/ipv4/ip4_addr.c core/ipv4/ip4_frag.c netif/ethernet.c \
             apps/sntp/sntp.c
 APP_SRCS  = main.c netif_liteeth.c netif_ethdma.c dhcpd.c dnsrelay.c proxy_lwip.c udp_proxy.c nat_icmp.c \
-            tcp_nat.c control.c flash.c
+            tcp_nat.c control.c flash.c thermal.c probe.c x25519_hw.c
 # Protocol plug-ins compiled in (ss and vmess always; add socks5 / http when needed).
 PROTOCOLS ?= ss vmess
-CORE_SRCS = pc_crypto.c pc_aes.c pc_hash.c pc_aead.c proto_ss.c proto_vmess.c pc_registry.c pc_config.c \
+CORE_SRCS = pc_crypto.c pc_aes.c pc_hash.c pc_aead.c pc_x25519.c proto_ss.c proto_vmess.c pc_registry.c pc_config.c \
             pc_ruledb.c \
             $(if $(filter socks5 http,$(PROTOCOLS)),proto_socks.c)
 
@@ -28,6 +28,8 @@ OBJS = $(OBJDIR)/crt0.o $(APP_SRCS:%.c=$(OBJDIR)/%.o) $(CORE_SRCS:%.c=$(OBJDIR)/
        $(OBJDIR)/platform.o $(OBJDIR)/config_blob.o $(LWIP_SRCS:%.c=$(OBJDIR)/lwip/%.o)
 
 CFLAGS += $(if $(filter socks5,$(PROTOCOLS)),,-DPC_NO_SOCKS5) $(if $(filter http,$(PROTOCOLS)),,-DPC_NO_HTTP)
+CFLAGS += -include $(COMMON)/i9_builtins.h
+CFLAGS += $(EXTRA_CFLAGS)              # (A/B builds: -D overrides of the #ifndef tunables.)
 CFLAGS += $(if $(PROFILE),-DI9_PROFILE) -O3 -I. -I$(CORE) -I$(GEN) -I$(LWIP)/src/include -fno-strict-aliasing -Wno-address
 
 COMMA = ,

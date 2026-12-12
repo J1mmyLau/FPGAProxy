@@ -56,10 +56,23 @@ typedef struct {
     uint32_t str;           /* Payload in the string pool (domain, keyword, name...). */
 } pc_rule_t;
 
+/* Group types: select (also load-balance / relay: their first member until selected), or chosen
+ * by health checks of the outbounds (the front end measures them, pc_group_autoselect()). */
+enum { PC_GROUP_SELECT, PC_GROUP_URLTEST, PC_GROUP_FALLBACK };
+#define PC_DELAY_UNTESTED 0               /* Outbound delays (ms) given to pc_group_autoselect(). */
+#define PC_DELAY_DEAD     0xffff
+#define PC_CHECK_URL      "http://www.gstatic.com/generate_204"
+
 typedef struct {
-    char    name[32];
-    uint8_t n, selected;
-    int16_t members[PC_MAX_MEMBERS];   /* Outbound / group / DIRECT / REJECT. */
+    char     name[32];
+    uint8_t  n, selected;
+    uint8_t  kind;                     /* PC_GROUP_*. */
+    uint16_t interval;                 /* url-test / fallback: s between checks (default 300), */
+    uint16_t timeout;                  /* ms a check may take (5000), */
+    uint16_t tolerance;                /* url-test: ms a member must be faster to replace the
+                                          current one (0), */
+    char     url[96];                  /* URL checked (PC_CHECK_URL). */
+    int16_t  members[PC_MAX_MEMBERS];  /* Outbound / group / DIRECT / REJECT. */
 } pc_group_t;
 
 typedef struct { uint32_t h, off; int32_t rule; } pc_dslot_t;      /* Domain index slot. */
@@ -69,6 +82,8 @@ typedef struct pc_config {
     uint16_t      redir_port;
     uint8_t       mode_direct;
     uint8_t       fast_direct;      /* Router key "fast-direct" (default true): DIRECT TCP by NAT. */
+    uint8_t       thermal_limit;    /* Router key "thermal-limit": throttling from this die
+                                       temperature, C (0: the firmware's default). */
     char          wan_ip[20];       /* Router keys (not mihomo): static WAN "a.b.c.d/len" ... */
     char          wan_gateway[16];
     char          wan_dns[16];
@@ -116,8 +131,20 @@ int pc_route(const pc_config_t *cfg, const pc_match_t *m, int *rule);
 
 /* Groups / names. */
 int  pc_target_find(const pc_config_t *cfg, const char *name);      /* -100 if unknown. */
+/* A target (outbound, group, DIRECT, REJECT) with groups resolved to their current selection. */
+int  pc_target_outbound(const pc_config_t *cfg, int target);
 const char *pc_target_name(const pc_config_t *cfg, int target);
 int  pc_group_select(pc_config_t *cfg, const char *group, const char *member);  /* <0: no such. */
+
+/* Health checks. delay[] (per outbound, ms; PC_DELAY_UNTESTED / PC_DELAY_DEAD) of a target: of an
+ * outbound its own, of a group that of its current selection, DIRECT / REJECT untested. */
+uint16_t pc_target_delay(const pc_config_t *cfg, const uint16_t *delay, int target);
+/* Re-select url-test groups (the member with the lowest delay, unless the current one is alive and
+ * within `tolerance` of it; nothing measured: unchanged) and fallback groups (the first member not
+ * dead; DIRECT, REJECT and untested members count as alive). switched(): each change, may be NULL.
+ * Returns the number of changes. */
+int pc_group_autoselect(pc_config_t *cfg, const uint16_t *delay,
+                        void (*switched)(const pc_config_t *cfg, int group, uint16_t delay));
 
 /* Sniff the destination host name from the first client bytes (TLS SNI or HTTP Host).
  * Returns 1 and fills host when found, 0 when the data is not TLS/HTTP, -1 when more data is

@@ -1,0 +1,23 @@
+#i9cfg  (first line marks a valid configuration in SPI flash)
+# Board throughput test (scripts/board_bench.py): WAN by DHCP on the home network, LAN cabled to a
+# PC whose other NIC is on the home network too and runs `board_bench.py serve` (HTTP + ssserver).
+# Set the ss server below to that PC's address. Paths:
+#   198.51.100.81 / .82 (TEST-NET-2, any port): ss chacha20-ietf-poly1305 / aes-256-gcm. The ss
+#         target is the sniffed HTTP Host (the client sends the PC's address there), so only the
+#         test's connections ever reach the ss server: real traffic (it may come back to the board
+#         through the PC's own way out, a loop) never matches.
+#   8083: intercepted and sniffed (a name rule comes before MATCH), then DIRECT relayed by the
+#         proxy core: the simulation's "DIRECT" path.
+#   Every other port: DIRECT by NAT (the rules come before every name rule: decided at the SYN,
+#         hardware fast path once established), the PC's other traffic included.
+redir-port: 7892
+proxies:
+  - {name: ss1, type: ss, server: 192.168.0.103, port: 8388, cipher: chacha20-ietf-poly1305, password: "i9-bench-password"}
+  - {name: ssaes, type: ss, server: 192.168.0.103, port: 8389, cipher: aes-256-gcm, password: "i9-bench-password"}
+rules:
+  - IP-CIDR,198.51.100.81/32,ss1
+  - IP-CIDR,198.51.100.82/32,ssaes
+  - DST-PORT,1-8082,DIRECT
+  - DST-PORT,8084-65535,DIRECT
+  - DOMAIN,direct.test,DIRECT
+  - MATCH,DIRECT

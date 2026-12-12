@@ -13,8 +13,16 @@ proxies:
   - {name: vmaes, type: vmess, server: 10.0.0.1, port: 10086, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, alterId: 0, cipher: aes-128-gcm}
   - {name: s5, type: socks5, server: 10.0.0.1, port: 1080, username: u1, password: pw2}
   - {name: hp, type: http, server: 10.0.0.1, port: 3128}
+  - {name: ssobfs, type: ss, server: 10.0.0.1, port: 8391, cipher: aes-128-gcm, password: "i9-test-password", plugin: obfs, plugin-opts: {mode: http, host: cdn.example.com}}
+  - {name: ssdead, type: ss, server: 10.0.0.1, port: 8399, cipher: aes-128-gcm, password: i9-test-password}
+  # Chained: reached through ss1 (directly, and through the group SEL).
+  - {name: home, type: ss, server: 10.0.0.1, port: 8393, cipher: aes-128-gcm, password: i9-home-password, dialer-proxy: ss1}
+  - {name: home2, type: ss, server: 10.0.0.1, port: 8393, cipher: aes-128-gcm, password: i9-home-password, dialer-proxy: SEL}
 proxy-groups:
   - {name: SEL, type: select, proxies: [ss1, REJECT]}
+  # Health-checked groups (ssdead: nothing listens on its port).
+  - {name: AUTO, type: url-test, url: 'http://10.0.0.1/hello.txt', interval: 60, proxies: [ssdead, ssobfs, ss1]}
+  - {name: FB, type: fallback, url: 'http://10.0.0.1/hello.txt', interval: 60, timeout: 3000, proxies: [ssdead, ssaes, DIRECT]}
 rule-providers:
   ads: {type: http, behavior: classical, url: "http://example.invalid/ads.yaml", path: ./ads.yaml}
 rules:
@@ -23,6 +31,8 @@ rules:
   - RULE-SET,ads,REJECT
   - GEOIP,TEST,REJECT
   - IP-CIDR,203.0.113.30/32,SEL
+  - IP-CIDR,203.0.113.31/32,AUTO
+  - IP-CIDR,203.0.113.32/32,FB
   - DOMAIN-SUFFIX,blocked.test,REJECT
   - DOMAIN-SUFFIX,udp-ss.test,ss1
   - DOMAIN-SUFFIX,udp-ss22.test,ss22
@@ -33,5 +43,8 @@ rules:
   - IP-CIDR,203.0.113.23/32,hp
   - IP-CIDR,203.0.113.24/32,ssaes
   - IP-CIDR,203.0.113.25/32,vmaes
+  - IP-CIDR,203.0.113.26/32,ssobfs
+  - IP-CIDR,203.0.113.27/32,home
+  - IP-CIDR,203.0.113.28/32,home2
   - IP-CIDR,10.0.0.0/8,DIRECT
   - MATCH,ss1

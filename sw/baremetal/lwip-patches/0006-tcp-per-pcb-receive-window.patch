@@ -1,0 +1,62 @@
+diff -ruN a/src/core/tcp.c b/src/core/tcp.c
+--- a/src/core/tcp.c	2026-12-11 04:16:25.677093744 +0800
++++ b/src/core/tcp.c	2026-12-11 04:16:25.701093560 +0800
+@@ -1256,7 +1256,7 @@
+   pcb->snd_lbb = iss - 1;
+   /* Start with a window that does not need scaling. When window scaling is
+      enabled and used, the window is enlarged when both sides agree on scaling. */
+-  pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
++  pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(pcb->rcv_wnd_max);
+   pcb->rcv_ann_right_edge = pcb->rcv_nxt;
+   pcb->snd_wnd = TCP_WND;
+   /* As initial send MSS, we use TCP_MSS but limit it to 536.
+@@ -1999,6 +1999,7 @@
+     pcb->snd_buf = TCP_SND_BUF;
+     /* Start with a window that does not need scaling. When window scaling is
+        enabled and used, the window is enlarged when both sides agree on scaling. */
++    pcb->rcv_wnd_max = TCP_WND;
+     pcb->rcv_wnd = pcb->rcv_ann_wnd = TCPWND_MIN16(TCP_WND);
+     pcb->ttl = TCP_TTL;
+     /* As initial send MSS, we use TCP_MSS but limit it to 536.
+diff -ruN a/src/core/tcp_in.c b/src/core/tcp_in.c
+--- a/src/core/tcp_in.c	2026-12-11 04:16:25.673093776 +0800
++++ b/src/core/tcp_in.c	2026-12-11 04:16:25.701093560 +0800
+@@ -1999,9 +1999,9 @@
+             pcb->rcv_scale = TCP_RCV_SCALE;
+             tcp_set_flags(pcb, TF_WND_SCALE);
+             /* window scaling is enabled, we can use the full receive window */
+-            LWIP_ASSERT("window not at default value", pcb->rcv_wnd == TCPWND_MIN16(TCP_WND));
+-            LWIP_ASSERT("window not at default value", pcb->rcv_ann_wnd == TCPWND_MIN16(TCP_WND));
+-            pcb->rcv_wnd = pcb->rcv_ann_wnd = TCP_WND;
++            LWIP_ASSERT("window not at default value", pcb->rcv_wnd == TCPWND_MIN16(pcb->rcv_wnd_max));
++            LWIP_ASSERT("window not at default value", pcb->rcv_ann_wnd == TCPWND_MIN16(pcb->rcv_wnd_max));
++            pcb->rcv_wnd = pcb->rcv_ann_wnd = pcb->rcv_wnd_max;
+           }
+           break;
+ #endif /* LWIP_WND_SCALE */
+diff -ruN a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
+--- a/src/include/lwip/tcp.h	2026-12-11 04:16:25.677093744 +0800
++++ b/src/include/lwip/tcp.h	2026-12-11 04:16:25.701093560 +0800
+@@ -137,12 +137,12 @@
+ #define RCV_WND_SCALE(pcb, wnd) (((wnd) >> (pcb)->rcv_scale))
+ #define SND_WND_SCALE(pcb, wnd) (((wnd) << (pcb)->snd_scale))
+ #define TCPWND16(x)             ((u16_t)LWIP_MIN((x), 0xFFFF))
+-#define TCP_WND_MAX(pcb)        ((tcpwnd_size_t)(((pcb)->flags & TF_WND_SCALE) ? TCP_WND : TCPWND16(TCP_WND)))
++#define TCP_WND_MAX(pcb)        ((tcpwnd_size_t)(((pcb)->flags & TF_WND_SCALE) ? (pcb)->rcv_wnd_max : TCPWND16((pcb)->rcv_wnd_max)))
+ #else
+ #define RCV_WND_SCALE(pcb, wnd) (wnd)
+ #define SND_WND_SCALE(pcb, wnd) (wnd)
+ #define TCPWND16(x)             (x)
+-#define TCP_WND_MAX(pcb)        TCP_WND
++#define TCP_WND_MAX(pcb)        ((pcb)->rcv_wnd_max)
+ #endif
+ /* Increments a tcpwnd_size_t and holds at max value rather than rollover */
+ #define TCP_WND_INC(wnd, inc)   do { \
+@@ -290,6 +290,7 @@
+   u32_t rcv_nxt;   /* next seqno expected */
+   tcpwnd_size_t rcv_wnd;   /* receiver window available */
+   tcpwnd_size_t rcv_ann_wnd; /* receiver window to announce */
++  tcpwnd_size_t rcv_wnd_max; /* receive window limit of this connection (TCP_WND at first) */
+   u32_t rcv_ann_right_edge; /* announced right edge of window */
+ 
+ #if LWIP_TCP_SACK_OUT

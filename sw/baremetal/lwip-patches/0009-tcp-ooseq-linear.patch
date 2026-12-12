@@ -1,0 +1,88 @@
+diff -ruN b/src/core/tcp_in.c c/src/core/tcp_in.c
+--- b/src/core/tcp_in.c	2026-12-12 03:43:05.687195249 +0800
++++ c/src/core/tcp_in.c	2026-12-12 03:43:06.799205363 +0800
+@@ -1817,6 +1817,9 @@
+ #if TCP_QUEUE_OOSEQ
+         /* We now check if we have segments on the ->ooseq queue that
+            are now in sequence. */
++        /* (Appended at rd_last, without walking the chain; tot_len set after the loop.) */
++        struct pbuf *rd_last = NULL;
++        u8_t rd_joined = 0;
+         while (pcb->ooseq != NULL &&
+                pcb->ooseq->tcphdr->seqno == pcb->rcv_nxt) {
+ 
+@@ -1837,10 +1840,17 @@
+                that's not a problem since we explicitly fix that before passing
+                recv_data to the application. */
+             if (recv_data) {
+-              pbuf_cat(recv_data, cseg->p);
++              if (rd_last == NULL) {
++                for (rd_last = recv_data; rd_last->next != NULL; rd_last = rd_last->next) {
++                }
++              }
++              rd_last->next = cseg->p;
++              rd_joined = 1;
+             } else {
+               recv_data = cseg->p;
+             }
++            for (rd_last = cseg->p; rd_last->next != NULL; rd_last = rd_last->next) {
++            }
+             cseg->p = NULL;
+           }
+           if (TCPH_FLAGS(cseg->tcphdr) & TCP_FIN) {
+@@ -1854,6 +1864,18 @@
+           pcb->ooseq = cseg->next;
+           tcp_seg_free(cseg);
+         }
++        if (rd_joined) {
++          /* tot_len as pbuf_cat leaves it (mod 2^16: pbuf_split_64k cuts the chain later). */
++          u32_t left = 0;
++          struct pbuf *q;
++          for (q = recv_data; q != NULL; q = q->next) {
++            left += q->len;
++          }
++          for (q = recv_data; q != NULL; q = q->next) {
++            q->tot_len = (u16_t)left;
++            left -= q->len;
++          }
++        }
+ #if LWIP_TCP_SACK_OUT
+         if (pcb->flags & TF_SACK) {
+           if (pcb->ooseq != NULL) {
+@@ -1925,6 +1947,7 @@
+           u32_t sackbeg = TCP_SEQ_LT(seqno, pcb->ooseq->tcphdr->seqno) ? seqno : pcb->ooseq->tcphdr->seqno;
+ #endif /* LWIP_TCP_SACK_OUT */
+           struct tcp_seg *next, *prev = NULL;
++          u8_t joined = 0;
+           for (next = pcb->ooseq; next != NULL; next = next->next) {
+             if (seqno == next->tcphdr->seqno) {
+               /* The sequence number of the incoming segment is the
+@@ -2020,6 +2043,18 @@
+                   /* segment "next" already contains all data */
+                   break;
+                 }
++                /* Right after the last segment (the usual case: what follows a hole): the data
++                   joins it, so the queue stays about one segment per range and this walk short. */
++                if (seqno == next->tcphdr->seqno + next->len &&
++                    !(TCPH_FLAGS(inseg.tcphdr) & TCP_FIN) &&
++                    (u32_t)next->len + inseg.len <= 0xfff0U &&
++                    !TCP_SEQ_GT((u32_t)tcplen + seqno, pcb->rcv_nxt + (u32_t)pcb->rcv_wnd)) {
++                  pbuf_ref(inseg.p);
++                  pbuf_cat(next->p, inseg.p);
++                  next->len = (u16_t)(next->len + inseg.len);
++                  joined = 1;
++                  break;
++                }
+                 next->next = tcp_seg_copy(&inseg);
+                 if (next->next != NULL) {
+                   if (TCP_SEQ_GT(next->tcphdr->seqno + next->len, seqno)) {
+@@ -2066,6 +2101,9 @@
+               }
+             } else {
+               next = NULL;
++              if (joined) {
++                tcp_add_sack(pcb, sackbeg, prev->tcphdr->seqno + prev->len);
++              }
+             }
+             if (next != NULL) {
+               u32_t sackend = next->tcphdr->seqno;

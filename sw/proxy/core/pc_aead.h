@@ -42,11 +42,13 @@ typedef struct { const uint8_t *p; uint32_t n; } pc_piece_t;
 void pc_aead_sg_begin(uint8_t *buf, size_t len, const pc_piece_t *pieces, int npieces);
 void pc_aead_sg_end(void);
 
-/* Called once while a DMA engine runs a command of at least PC_AEAD_BUSY_MIN bytes, instead of
- * only polling it: other work that does not use the engines or the buffers of the command (NULL:
+/* Called while a DMA engine runs a command of at least PC_AEAD_BUSY_MIN bytes, instead of only
+ * polling it: other work that does not use the engines or the buffers of the command, a step at a
+ * time (first: first call for this command), again until it returns 0 or the engine is done (NULL:
  * none). */
 #define PC_AEAD_BUSY_MIN 1024
-extern void (*pc_aead_busy_hook)(void);
+extern int (*pc_aead_busy_hook)(int first);
+extern uint32_t pc_aead_wait_cycles, pc_aead_waits;     /* Engine commands waited for, cycles. */
 
 /* Lookup by name; prefer_hw selects the engine when it is attached. */
 const pc_aead_alg_t *pc_aead_find(const char *name, int prefer_hw);

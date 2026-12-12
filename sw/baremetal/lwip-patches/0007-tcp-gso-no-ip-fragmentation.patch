@@ -1,0 +1,15 @@
+diff -ruN a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
+--- a/src/core/ipv4/ip4.c	2026-12-11 05:41:17.953807227 +0800
++++ b/src/core/ipv4/ip4.c	2026-12-11 05:41:17.989806949 +0800
+@@ -1038,8 +1038,9 @@
+ #endif /* LWIP_MULTICAST_TX_OPTIONS */
+ #endif /* ENABLE_LOOPBACK */
+ #if IP_FRAG
+-  /* don't fragment if interface has mtu set to 0 [loopif] */
+-  if (netif->mtu && (p->tot_len > netif->mtu)) {
++  /* don't fragment if interface has mtu set to 0 [loopif]; TCP segments larger than the MTU come
++     from connections with segmentation offload: the netif cuts them into frames */
++  if (netif->mtu && (p->tot_len > netif->mtu) && IPH_PROTO(iphdr) != IP_PROTO_TCP) {
+     return ip4_frag(p, netif, dest);
+   }
+ #endif /* IP_FRAG */

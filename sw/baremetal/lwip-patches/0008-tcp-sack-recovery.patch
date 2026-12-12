@@ -1,0 +1,610 @@
+diff -ruN a/src/core/tcp_in.c b/src/core/tcp_in.c
+--- a/src/core/tcp_in.c	2026-12-11 18:37:27.201594678 +0800
++++ b/src/core/tcp_in.c	2026-12-12 03:43:05.687195249 +0800
+@@ -85,6 +85,16 @@
+ static u8_t recv_flags;
+ static struct pbuf *recv_data;
+ 
++#if LWIP_TCP_SACK_RECOVERY
++/* SACK blocks of the segment being processed (tcp_parseopt). */
++static u32_t sack_left[4], sack_right[4];
++static u8_t sack_num;
++static u8_t tcp_sack_mark(struct tcp_pcb *pcb);
++static u8_t tcp_sack_resend(struct tcp_pcb *pcb, int n);
++static void tcp_sack_fast(struct tcp_pcb *pcb);
++static void tcp_sack_lost(struct tcp_pcb *pcb);
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+ struct tcp_pcb *tcp_input_pcb;
+ 
+ /* Forward declarations. */
+@@ -1171,11 +1181,167 @@
+  *
+  * Called from tcp_process().
+  */
++#if LWIP_TCP_SACK_RECOVERY
++/* Marks the unacked segments the segment's SACK blocks cover; raises sack_high. 1: new data SACKed. */
++static u8_t
++tcp_sack_mark(struct tcp_pcb *pcb)
++{
++  struct tcp_seg *seg;
++  u8_t i, fresh = 0;
++
++  if (!TCP_SEQ_BETWEEN(pcb->sack_high, pcb->lastack, pcb->snd_nxt)) {
++    pcb->sack_high = pcb->lastack;
++  }
++  for (i = 0; i < sack_num; i++) {
++    u32_t l = sack_left[i], r = sack_right[i];
++    if (!TCP_SEQ_GT(r, ackno) || TCP_SEQ_GT(r, pcb->snd_nxt)) {
++      continue;                            /* (D-SACK / below the cumulative ACK / bogus.) */
++    }
++    if (TCP_SEQ_GT(r, pcb->sack_high)) {
++      pcb->sack_high = r;
++    }
++    for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++      u32_t s = lwip_ntohl(seg->tcphdr->seqno);
++      u32_t e = s + TCP_TCPLEN(seg);
++      if (TCP_SEQ_GEQ(s, r)) {
++        break;
++      }
++      if (!(seg->flags & TF_SEG_SACKED) && TCP_SEQ_GEQ(s, l) && TCP_SEQ_LEQ(e, r)) {
++        seg->flags |= TF_SEG_SACKED;
++        fresh = 1;
++      }
++    }
++  }
++  return fresh;
++}
++
++/* Fast recovery: resends up to n pieces (a frame each) of the holes the peer reported, from
++ * high_rxt up: bytes below the highest SACKed one that neither this ACK's SACK blocks nor a SACKed
++ * segment cover. A piece goes in a segment of its own (tcp_resend_range): a frame lost from a large
++ * (offloaded) segment costs one frame again, not the segment. Returns the pieces sent. */
++static u8_t
++tcp_sack_resend(struct tcp_pcb *pcb, int n)
++{
++  struct tcp_seg *seg = pcb->unacked;
++  u16_t piece = (u16_t)LWIP_MIN(pcb->mss, TCP_MSS);
++  u8_t i, moved, sent = 0;
++  u32_t s, e, ss = 0, se = 0;
++
++  if (TCP_SEQ_LT(pcb->high_rxt, pcb->lastack)) {
++    pcb->high_rxt = pcb->lastack;
++  }
++  while (n > 0 && TCP_SEQ_LT(pcb->high_rxt, pcb->sack_high)) {
++    s = pcb->high_rxt;
++    do {                                     /* Past what the peer holds or is resent already. */
++      moved = 0;
++      for (i = 0; i < sack_num; i++) {
++        if (TCP_SEQ_LEQ(sack_left[i], s) && TCP_SEQ_LT(s, sack_right[i])) {
++          s = sack_right[i];
++          moved = 1;
++        }
++      }
++      while (seg != NULL && !TCP_SEQ_LT(s, lwip_ntohl(seg->tcphdr->seqno) + seg->len)) {
++        seg = seg->next;                     /* (The segment holding s: the queue is in order.) */
++      }
++      if (seg == NULL) {
++        return sent;
++      }
++      ss = lwip_ntohl(seg->tcphdr->seqno);
++      se = ss + seg->len;
++      if (TCP_SEQ_LT(s, ss) || (seg->flags & TF_SEG_SACKED)) {
++        /* SACKed segment: past it. Before it: data moved back to the unsent queue (go-back-N
++           retransmission), sent from there. */
++        s = (seg->flags & TF_SEG_SACKED) ? se : ss;
++        moved = 1;
++      }
++    } while (moved);
++    if (!TCP_SEQ_LT(s, pcb->sack_high)) {
++      break;
++    }
++    e = s + piece;
++    for (i = 0; i < sack_num; i++) {         /* Up to the next block. */
++      if (TCP_SEQ_GT(sack_left[i], s) && TCP_SEQ_LT(sack_left[i], e)) {
++        e = sack_left[i];
++      }
++    }
++    if (TCP_SEQ_GT(e, se)) {
++      e = se;
++    }
++    if (TCP_SEQ_GT(e, pcb->sack_high)) {
++      e = pcb->sack_high;
++    }
++    if (tcp_resend_range(pcb, seg, s, (u16_t)(e - s)) != ERR_OK) {
++      break;
++    }
++    pcb->high_rxt = e;
++    n--;
++    sent++;
++  }
++  return sent;
++}
++
++#ifndef TCP_SACK_LOST_DETECT
++#define TCP_SACK_LOST_DETECT 1   /* (0: wait for the time-out, for comparisons.) */
++#endif
++
++/* A resent piece lost again: the cumulative ACK still stops at a piece resent in this recovery
++ * although the peer SACKed data sent after the watch on it began (when the ACK reached it, or the
++ * last resend: a round trip at least). Resent once more instead of waiting for the time-out. */
++static void
++tcp_sack_lost(struct tcp_pcb *pcb)
++{
++  if (pcb->rxt_head != pcb->lastack) {
++    pcb->rxt_head = pcb->lastack;
++    pcb->rxt_mark = pcb->snd_nxt;
++  } else if (TCP_SEQ_GT(pcb->sack_high, pcb->rxt_mark) && TCP_SEQ_GT(pcb->high_rxt, pcb->lastack)) {
++    u32_t high = pcb->high_rxt;
++    pcb->high_rxt = pcb->lastack;
++    if (tcp_sack_resend(pcb, 1) != 0) {
++      tcp_stat_lost++;
++    }
++    if (TCP_SEQ_GT(high, pcb->high_rxt)) {
++      pcb->high_rxt = high;
++    }
++    pcb->rxt_mark = pcb->snd_nxt;
++  }
++}
++
++/* Fast retransmit with SACK: the first hole (it starts at the cumulative ACK) as tcp_sack_resend
++ * does; then recovery until the data sent so far is acknowledged. */
++static void
++tcp_sack_fast(struct tcp_pcb *pcb)
++{
++  pcb->recover = pcb->snd_nxt;
++  pcb->high_rxt = pcb->lastack;
++  pcb->rxt_head = pcb->lastack;
++  pcb->rxt_mark = pcb->snd_nxt;
++  if (tcp_sack_resend(pcb, 1) == 0) {
++    tcp_rexmit_fast(pcb);                    /* (No piece could go: the whole first segment.) */
++    return;
++  }
++  tcp_stat_fast++;
++  pcb->ssthresh = LWIP_MIN(pcb->cwnd, pcb->snd_wnd) / 2;
++  if (pcb->ssthresh < (2U * pcb->mss)) {
++    pcb->ssthresh = 2 * pcb->mss;
++  }
++  pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
++  if (pcb->nrtx < 0xFF) {
++    ++pcb->nrtx;
++  }
++  pcb->rttest = 0;
++  tcp_set_flags(pcb, TF_INFR);
++  pcb->rtime = 0;
++}
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+ static void
+ tcp_receive(struct tcp_pcb *pcb)
+ {
+   s16_t m;
+   u32_t right_wnd_edge;
++#if LWIP_TCP_SACK_RECOVERY
++  u8_t sack_fresh = 0;
++#endif
+ 
+   LWIP_ASSERT("tcp_receive: invalid pcb", pcb != NULL);
+   LWIP_ASSERT("tcp_receive: wrong state", pcb->state >= ESTABLISHED);
+@@ -1227,12 +1393,23 @@
+      *
+      */
+ 
++#if LWIP_TCP_SACK_RECOVERY
++    if (sack_num != 0 && pcb->unacked != NULL) {
++      sack_fresh = tcp_sack_mark(pcb);
++    }
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+     /* Clause 1 */
+     if (TCP_SEQ_LEQ(ackno, pcb->lastack)) {
+       /* Clause 2 */
+       if (tcplen == 0) {
+-        /* Clause 3 */
++        /* Clause 3 (or new data SACKed: some receivers shrink the window by the out-of-order
++           data they hold, RFC 6675) */
++#if LWIP_TCP_SACK_RECOVERY
++        if (pcb->snd_wl2 + pcb->snd_wnd == right_wnd_edge || sack_fresh) {
++#else
+         if (pcb->snd_wl2 + pcb->snd_wnd == right_wnd_edge) {
++#endif
+           /* Clause 4 */
+           if (pcb->rtime >= 0) {
+             /* Clause 5 */
+@@ -1246,8 +1423,23 @@
+               }
+               if (pcb->dupacks >= 3) {
+                 /* Do fast retransmit (checked via TF_INFR, not via dupacks count) */
++#if LWIP_TCP_SACK_RECOVERY
++                if (!(pcb->flags & TF_INFR) && (pcb->flags & TF_SACK) &&
++                    TCP_SEQ_GT(pcb->sack_high, pcb->lastack)) {
++                  tcp_sack_fast(pcb);
++                } else
++#endif /* LWIP_TCP_SACK_RECOVERY */
+                 tcp_rexmit_fast(pcb);
+               }
++#if LWIP_TCP_SACK_RECOVERY
++              /* In recovery (after a partial ACK too: dupacks restarted from 0), the holes. */
++              if (pcb->flags & TF_INFR) {
++                if (TCP_SACK_LOST_DETECT) {
++                  tcp_sack_lost(pcb);
++                }
++                tcp_sack_resend(pcb, 2);
++              }
++#endif /* LWIP_TCP_SACK_RECOVERY */
+             }
+           }
+         }
+@@ -1255,14 +1447,23 @@
+     } else if (TCP_SEQ_BETWEEN(ackno, pcb->lastack + 1, pcb->snd_nxt)) {
+       /* We come here when the ACK acknowledges new data. */
+       tcpwnd_size_t acked;
++      u8_t partial = 0;
+ 
+       /* Reset the "IN Fast Retransmit" flag, since we are no longer
+          in fast retransmit. Also reset the congestion window to the
+          slow start threshold. */
+       if (pcb->flags & TF_INFR) {
+-        tcp_clear_flags(pcb, TF_INFR);
+-        pcb->cwnd = pcb->ssthresh;
+-        pcb->bytes_acked = 0;
++#if LWIP_TCP_SACK_RECOVERY
++        /* A partial ACK (data sent before recovery still missing): recovery goes on. */
++        if ((pcb->flags & TF_SACK) && TCP_SEQ_LT(ackno, pcb->recover)) {
++          partial = 1;
++        } else
++#endif /* LWIP_TCP_SACK_RECOVERY */
++        {
++          tcp_clear_flags(pcb, TF_INFR);
++          pcb->cwnd = pcb->ssthresh;
++          pcb->bytes_acked = 0;
++        }
+       }
+ 
+       /* Reset the number of retransmissions. */
+@@ -1279,8 +1480,8 @@
+       pcb->lastack = ackno;
+ 
+       /* Update the congestion control variables (cwnd and
+-         ssthresh). */
+-      if (pcb->state >= ESTABLISHED) {
++         ssthresh). Not during recovery. */
++      if (pcb->state >= ESTABLISHED && !partial) {
+         if (pcb->cwnd < pcb->ssthresh) {
+           tcpwnd_size_t increase;
+           /* limit to 1 SMSS segment during period following RTO */
+@@ -1317,6 +1518,23 @@
+          in fact have been sent once. */
+       pcb->unsent = tcp_free_acked_segments(pcb, pcb->unsent, "unsent", pcb->unacked);
+ 
++#if LWIP_TCP_SACK_RECOVERY
++      if (partial && pcb->unacked != NULL) {
++        /* NewReno: a hole starts at the new cumulative ACK too; a piece of it (unless resent in
++           this recovery already) and of the next holes. (RFC 6582: the window deflated by what was
++           acked, plus one segment.) */
++        pcb->cwnd = pcb->cwnd > acked ? (tcpwnd_size_t)(pcb->cwnd - acked) : 0;
++        TCP_WND_INC(pcb->cwnd, pcb->mss);
++        if (!TCP_SEQ_GT(pcb->sack_high, pcb->lastack) && !TCP_SEQ_GT(pcb->high_rxt, pcb->lastack)) {
++          pcb->sack_high = pcb->lastack + LWIP_MIN(pcb->mss, TCP_MSS);   /* (No SACK above it.) */
++        }
++        if (TCP_SACK_LOST_DETECT) {
++          tcp_sack_lost(pcb);
++        }
++        tcp_sack_resend(pcb, 2);
++      }
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+       /* If there's nothing left to acknowledge, stop the retransmit
+          timer, otherwise reset it to start again */
+       if (pcb->unacked == NULL) {
+@@ -1474,6 +1692,9 @@
+         /* must be a duplicate of a packet that has already been correctly handled */
+ 
+         LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_receive: duplicate seqno %"U32_F"\n", seqno));
++#if LWIP_TCP_SACK_RECOVERY
++        tcp_stat_rx_dup++;
++#endif
+         tcp_ack_now(pcb);
+       }
+     }
+@@ -1670,6 +1891,9 @@
+ 
+       } else {
+         /* We get here if the incoming segment is out-of-sequence. */
++#if LWIP_TCP_SACK_RECOVERY
++        tcp_stat_rx_ooo++;
++#endif
+ 
+ #if TCP_QUEUE_OOSEQ
+         /* We queue the segment on the ->ooseq queue. */
+@@ -1910,6 +2134,9 @@
+       }
+     } else {
+       /* The incoming segment is not within the window. */
++#if LWIP_TCP_SACK_RECOVERY
++      tcp_stat_rx_oow++;
++#endif
+       tcp_send_empty_ack(pcb);
+     }
+   } else {
+@@ -1952,6 +2179,9 @@
+ #endif
+ 
+   LWIP_ASSERT("tcp_parseopt: invalid pcb", pcb != NULL);
++#if LWIP_TCP_SACK_RECOVERY
++  sack_num = 0;
++#endif
+ 
+   /* Parse the TCP MSS option, if present. */
+   if (tcphdr_optlen != 0) {
+@@ -2045,6 +2275,30 @@
+           }
+           break;
+ #endif /* LWIP_TCP_SACK_OUT */
++#if LWIP_TCP_SACK_RECOVERY
++        case LWIP_TCP_OPT_SACK:
++          data = tcp_get_next_optbyte();
++          if (data < 10 || ((data - 2) & 7) != 0 || (tcp_optidx - 2 + data) > tcphdr_optlen) {
++            LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
++            return;
++          }
++          for (data = (u8_t)((data - 2) >> 3); data > 0; data--) {
++            u32_t l = 0, r = 0;
++            int i;
++            for (i = 0; i < 4; i++) {
++              l = (l << 8) | tcp_get_next_optbyte();
++            }
++            for (i = 0; i < 4; i++) {
++              r = (r << 8) | tcp_get_next_optbyte();
++            }
++            if ((pcb->flags & TF_SACK) && sack_num < 4 && TCP_SEQ_LT(l, r)) {
++              sack_left[sack_num] = l;
++              sack_right[sack_num] = r;
++              sack_num++;
++            }
++          }
++          break;
++#endif /* LWIP_TCP_SACK_RECOVERY */
+         default:
+           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: other\n"));
+           data = tcp_get_next_optbyte();
+diff -ruN a/src/core/tcp_out.c b/src/core/tcp_out.c
+--- a/src/core/tcp_out.c	2026-12-11 18:37:27.177594459 +0800
++++ b/src/core/tcp_out.c	2026-12-12 03:43:05.679195176 +0800
+@@ -1657,6 +1657,67 @@
+   return err;
+ }
+ 
++#if LWIP_TCP_SACK_RECOVERY
++u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
++u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++
++/**
++ * Resend [seq, seq + len) of an unacked segment (part of a hole the peer reported) in a segment of
++ * its own, a copy: only the missing bytes go out again whatever the segment's size (segmentation
++ * offload: up to 11 frames), and the netif driver may still hold the segment. Not an RTT sample.
++ */
++err_t
++tcp_resend_range(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t seq, u16_t len)
++{
++  struct netif *netif;
++  struct pbuf *p;
++  struct tcp_hdr *th;
++  u16_t off;
++  err_t err;
++
++  netif = tcp_route(pcb, &pcb->local_ip, &pcb->remote_ip);
++  if (netif == NULL) {
++    return ERR_RTE;
++  }
++  p = pbuf_alloc(PBUF_IP, (u16_t)(TCP_HLEN + len), PBUF_RAM);
++  if (p == NULL) {
++    return ERR_MEM;
++  }
++  /* The data follows the segment's TCP header (seg->p may start at a lower layer's header). */
++  off = (u16_t)((u8_t *)seg->tcphdr - (u8_t *)seg->p->payload + TCPH_HDRLEN_BYTES(seg->tcphdr) +
++                (seq - lwip_ntohl(seg->tcphdr->seqno)));
++  if (pbuf_copy_partial(seg->p, (u8_t *)p->payload + TCP_HLEN, len, off) != len) {
++    pbuf_free(p);
++    return ERR_VAL;
++  }
++  th = (struct tcp_hdr *)p->payload;
++  th->src = seg->tcphdr->src;
++  th->dest = seg->tcphdr->dest;
++  th->seqno = lwip_htonl(seq);
++  th->ackno = lwip_htonl(pcb->rcv_nxt);
++  TCPH_HDRLEN_FLAGS_SET(th, 5, TCP_ACK);
++  th->wnd = lwip_htons(TCPWND_MIN16(RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd)));
++  th->chksum = 0;
++  th->urgp = 0;
++  pcb->rcv_ann_right_edge = pcb->rcv_nxt + pcb->rcv_ann_wnd;
++#if CHECKSUM_GEN_TCP
++  IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_TCP) {
++    th->chksum = ip_chksum_pseudo(p, IP_PROTO_TCP, p->tot_len, &pcb->local_ip, &pcb->remote_ip);
++  }
++#endif /* CHECKSUM_GEN_TCP */
++  TCP_STATS_INC(tcp.xmit);
++  NETIF_SET_HINTS(netif, &(pcb->netif_hints));
++  err = ip_output_if(p, &pcb->local_ip, &pcb->remote_ip, pcb->ttl, pcb->tos, IP_PROTO_TCP, netif);
++  NETIF_RESET_HINTS(netif);
++  pbuf_free(p);
++  if (err == ERR_OK) {
++    MIB2_STATS_INC(mib2.tcpretranssegs);
++    tcp_stat_holes++;
++  }
++  return err;
++}
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+ /**
+  * Requeue all unacked segments for retransmission
+  *
+@@ -1668,6 +1729,10 @@
+ tcp_rexmit_rto_prepare(struct tcp_pcb *pcb)
+ {
+   struct tcp_seg *seg;
++#if LWIP_TCP_SACK_RECOVERY
++  struct tcp_seg *keep, **keep_tail, *resend, **resend_tail, *last_resend, *next;
++  u32_t end;
++#endif
+ 
+   LWIP_ASSERT("tcp_rexmit_rto_prepare: invalid pcb", pcb != NULL);
+ 
+@@ -1687,8 +1752,43 @@
+   }
+   if (tcp_output_segment_busy(seg)) {
+     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_rexmit_rto: segment busy\n"));
++#if LWIP_TCP_SACK_RECOVERY
++    tcp_stat_busy++;
++#endif
+     return ERR_VAL;
+   }
++#if LWIP_TCP_SACK_RECOVERY
++  /* The SACKed segments stay in the unacked queue (in order): only the others are resent. */
++  keep = NULL; keep_tail = &keep; resend = NULL; resend_tail = &resend; last_resend = NULL; end = 0;
++  for (seg = pcb->unacked; seg != NULL; seg = next) {
++    next = seg->next;
++    end = lwip_ntohl(seg->tcphdr->seqno) + TCP_TCPLEN(seg);
++    if (seg->flags & TF_SEG_SACKED) {
++      *keep_tail = seg; keep_tail = &seg->next;
++    } else {
++      *resend_tail = seg; resend_tail = &seg->next; last_resend = seg;
++    }
++  }
++  *keep_tail = NULL;
++  *resend_tail = NULL;
++  tcp_clear_flags(pcb, TF_INFR);
++  tcp_stat_rto++;
++  if (resend != NULL && keep != NULL) {
++    last_resend->next = pcb->unsent;
++    pcb->unsent = resend;
++    pcb->unacked = keep;
++    tcp_set_flags(pcb, TF_RTO);
++    pcb->rto_end = end;
++    pcb->rttest = 0;
++    return ERR_OK;
++  }
++  /* All or nothing SACKed: go back N (the peer may have discarded what it SACKed). */
++  pcb->unacked = resend != NULL ? resend : keep;
++  for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++    seg->flags &= (u8_t)~TF_SEG_SACKED;
++  }
++  for (seg = pcb->unacked; seg->next != NULL; seg = seg->next);
++#endif /* LWIP_TCP_SACK_RECOVERY */
+   /* concatenate unsent queue after unacked queue */
+   seg->next = pcb->unsent;
+ #if TCP_OVERSIZE_DBGCHECK
+@@ -1775,6 +1875,9 @@
+      due to deferred transmission. */
+   if (tcp_output_segment_busy(seg)) {
+     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_rexmit busy\n"));
++#if LWIP_TCP_SACK_RECOVERY
++    tcp_stat_busy++;
++#endif
+     return ERR_VAL;
+   }
+ 
+@@ -1822,6 +1925,10 @@
+   LWIP_ASSERT("tcp_rexmit_fast: invalid pcb", pcb != NULL);
+ 
+   if (pcb->unacked != NULL && !(pcb->flags & TF_INFR)) {
++#if LWIP_TCP_SACK_RECOVERY
++    pcb->recover = pcb->snd_nxt;
++    pcb->high_rxt = pcb->lastack;
++#endif /* LWIP_TCP_SACK_RECOVERY */
+     /* This is fast retransmit. Retransmit the first unacked segment. */
+     LWIP_DEBUGF(TCP_FR_DEBUG,
+                 ("tcp_receive: dupacks %"U16_F" (%"U32_F
+@@ -1844,6 +1951,9 @@
+ 
+       pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
+       tcp_set_flags(pcb, TF_INFR);
++#if LWIP_TCP_SACK_RECOVERY
++      tcp_stat_fast++;
++#endif
+ 
+       /* Reset the retransmission timer to prevent immediate rto retransmissions */
+       pcb->rtime = 0;
+diff -ruN a/src/include/lwip/opt.h b/src/include/lwip/opt.h
+--- a/src/include/lwip/opt.h	2026-12-11 18:37:26.685589953 +0800
++++ b/src/include/lwip/opt.h	2026-12-12 03:43:05.667195067 +0800
+@@ -1329,6 +1329,18 @@
+ #endif
+ 
+ /**
++ * LWIP_TCP_SACK_RECOVERY==1: loss recovery of the sending side using the peer's SACK blocks
++ * (needs LWIP_TCP_SACK_OUT for the negotiation): an ACK that SACKs new data counts as a duplicate
++ * ACK whatever its window, fast recovery resends the holes below the highest SACKed byte (in
++ * pieces of a frame, copies: not whole segments) and lasts until the data sent before it is
++ * acknowledged (partial ACKs: NewReno), and a retransmission time-out does not resend SACKed
++ * segments.
++ */
++#if !defined LWIP_TCP_SACK_RECOVERY || defined __DOXYGEN__
++#define LWIP_TCP_SACK_RECOVERY          0
++#endif
++
++/**
+  * LWIP_TCP_MAX_SACK_NUM: The maximum number of SACK values to include in TCP segments.
+  * Must be at least 1, but is only used if LWIP_TCP_SACK_OUT is enabled.
+  * NOTE: Even though we never send more than 3 or 4 SACK ranges in a single segment
+diff -ruN a/src/include/lwip/priv/tcp_priv.h b/src/include/lwip/priv/tcp_priv.h
+--- a/src/include/lwip/priv/tcp_priv.h	2026-12-11 18:37:27.169594385 +0800
++++ b/src/include/lwip/priv/tcp_priv.h	2026-12-12 03:43:05.675195139 +0800
+@@ -81,6 +81,9 @@
+ void             tcp_abandon (struct tcp_pcb *pcb, int reset);
+ err_t            tcp_send_empty_ack(struct tcp_pcb *pcb);
+ err_t            tcp_rexmit  (struct tcp_pcb *pcb);
++#if LWIP_TCP_SACK_RECOVERY
++err_t            tcp_resend_range(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t seq, u16_t len);
++#endif /* LWIP_TCP_SACK_RECOVERY */
+ err_t            tcp_rexmit_rto_prepare(struct tcp_pcb *pcb);
+ void             tcp_rexmit_rto_commit(struct tcp_pcb *pcb);
+ void             tcp_rexmit_rto  (struct tcp_pcb *pcb);
+@@ -267,6 +270,7 @@
+                                                checksummed into 'chksum' */
+ #define TF_SEG_OPTS_WND_SCALE   (u8_t)0x08U /* Include WND SCALE option (only used in SYN segments) */
+ #define TF_SEG_OPTS_SACK_PERM   (u8_t)0x10U /* Include SACK Permitted option (only used in SYN segments) */
++#define TF_SEG_SACKED           (u8_t)0x20U /* The peer SACKed all of it (LWIP_TCP_SACK_RECOVERY) */
+   struct tcp_hdr *tcphdr;  /* the TCP header */
+ };
+ 
+@@ -275,6 +279,7 @@
+ #define LWIP_TCP_OPT_MSS        2
+ #define LWIP_TCP_OPT_WS         3
+ #define LWIP_TCP_OPT_SACK_PERM  4
++#define LWIP_TCP_OPT_SACK       5
+ #define LWIP_TCP_OPT_TS         8
+ 
+ #define LWIP_TCP_OPT_LEN_MSS    4
+diff -ruN a/src/include/lwip/tcp.h b/src/include/lwip/tcp.h
+--- a/src/include/lwip/tcp.h	2026-12-11 18:37:27.205594715 +0800
++++ b/src/include/lwip/tcp.h	2026-12-12 03:43:05.671195102 +0800
+@@ -323,6 +323,14 @@
+   /* first byte following last rto byte */
+   u32_t rto_end;
+ 
++#if LWIP_TCP_SACK_RECOVERY
++  u32_t sack_high; /* One past the highest byte the peer SACKed (meaningful in (lastack, snd_nxt]) */
++  u32_t recover;   /* snd_nxt when fast recovery began: it ends once that is acknowledged */
++  u32_t high_rxt;  /* Holes resent in this recovery up to there */
++  u32_t rxt_head;  /* Cumulative ACK being watched for a lost retransmission... */
++  u32_t rxt_mark;  /* ...since snd_nxt was there: SACKs above it while the ACK stays = lost again */
++#endif /* LWIP_TCP_SACK_RECOVERY */
++
+   /* sender variables */
+   u32_t snd_nxt;   /* next new seqno to be sent */
+   u32_t snd_wl1, snd_wl2; /* Sequence and acknowledgement numbers of last
+@@ -489,6 +497,13 @@
+ void             tcp_setprio (struct tcp_pcb *pcb, u8_t prio);
+ 
+ err_t            tcp_output  (struct tcp_pcb *pcb);
++#if LWIP_TCP_SACK_RECOVERY
++/* Counters: SACK holes resent, fast retransmits, retransmission time-outs, retransmissions put
++   off (segment still held by the netif driver), retransmissions lost and resent again; segments
++   received out of order, already received (duplicates), outside the window. */
++extern u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
++extern u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++#endif /* LWIP_TCP_SACK_RECOVERY */
+ 
+ err_t            tcp_tcp_get_tcp_addrinfo(struct tcp_pcb *pcb, int local, ip_addr_t *addr, u16_t *port);
+ 

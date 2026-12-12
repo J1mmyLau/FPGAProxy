@@ -73,14 +73,25 @@ void *pc_calloc(size_t n, size_t size);
 #define TCP_MSS                     1460
 #define TCP_MSL                     10000           /* TIME-WAIT 20 s: pcbs return to the shared heap sooner */
 #define LWIP_WND_SCALE              1
-#define TCP_RCV_SCALE               2               /* Up to 256 KB window: high-RTT WAN links are not window-starved */
-#define TCP_WND                     (42 * TCP_MSS)  /* 61 KB (< 65535 so pbuf_cat tot_len never wraps) */
-#define TCP_SND_BUF                 (64 * TCP_MSS)  /* 93 KB TX flight window */
-#define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
+#define TCP_RCV_SCALE               6               /* Windows up to 4 MB (64-byte units) */
+#define TCP_WND                     (44 * TCP_MSS)  /* 63 KB at first: the proxy grows a connection's
+                                                       (lwip-patches/0006 rcv_wnd_max) with its RTT */
+#define TCP_SND_BUF                 (64 * TCP_MSS)  /* 93 KB TX flight window (grown likewise) */
+#define TCP_SND_QUEUELEN            4096            /* (Bound only: the send buffers decide) */
 #define TCP_LISTEN_BACKLOG          1
 #define LWIP_TCP_KEEPALIVE          1
 #define TCP_QUEUE_OOSEQ             1
-#define LWIP_TCP_SACK_OUT           0
+#define LWIP_TCP_SACK_OUT           1               /* Losses on long paths: the sender resends only them */
+/* Our sending side: the peer's SACKs drive the recovery (lwip-patches/0008). Without, a burst of
+ * losses toward a client (a slow NIC, Wi-Fi) ended in time-outs and resending all in flight, and
+ * macOS's duplicate ACKs (window shrunk by the out-of-order data) never started fast recovery. */
+#ifndef LWIP_TCP_SACK_RECOVERY
+#define LWIP_TCP_SACK_RECOVERY      1
+#endif
+/* 100 ms slow timer: time-outs of 300 ms on a LAN (3 ticks: lwIP's floor), not 1.5 s. */
+#ifndef TCP_TMR_INTERVAL
+#define TCP_TMR_INTERVAL            50
+#endif
 #define LWIP_TCP_PCB_HASH           1               /* Connection index (lwip-patches/0003): O(1) demux with ~2000 pcbs */
 #define LWIP_TCP_ZEROCOPY_REF       1               /* Ref-counted zero-copy tcp_write_ref (lwip-patches/0004) */
 
@@ -89,8 +100,8 @@ void *pc_calloc(size_t n, size_t size);
 #define LWIP_NETIF_LINK_CALLBACK    0
 #define LWIP_NETIF_HOSTNAME         1
 #define LWIP_SINGLE_NETIF           0
-#define LWIP_HAVE_LOOPIF            0
-#define LWIP_NETIF_LOOPBACK         0
+#define LWIP_HAVE_LOOPIF            1               /* 127.0.0.1: chained proxies (proxy_lwip.c) */
+#define LWIP_NETIF_LOOPBACK         1
 
 /* SNTP (protocols with timestamps: VMess, Shadowsocks 2022). */
 #define SNTP_SERVER_DNS             1

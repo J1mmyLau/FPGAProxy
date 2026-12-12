@@ -15,11 +15,12 @@ ping 和其他 IP 协议（GRE/ESP 等）走 NAT——LAN 的 IPv4 流量全部�
 | CPU | VexiiRiscv RV32IMC（M 模式，写回 L1） | VexRiscv-SMP RV32IMAC + MMU |
 | 软件 | lwIP + proxy-core 固件，约 130 KB | Linux 6.12 + BusyBox + nftables |
 | 8 MB 内存 | TCP 连接与 UDP 流共用约 7 MB 堆，按剩余内存动态接纳（仿真实测 2000 条并发代理连接） | **仿真实测 OOM**（内核 3.1 MB + rootfs 2.8 MB 常驻） |
-| 状态 | 真板验证（110 MHz，两个千兆口接网线实测）+ 仿真端到端（真实 ssserver / sing-box） | 需要外接内存（扩展口接 SDRAM/HyperRAM）才能用 |
+| 状态 | **真板日常使用**（比特流和固件在 SPI Flash 里，上电约 8 s 可用）+ 仿真端到端（真实 ssserver / sing-box） | 需要外接内存（扩展口接 SDRAM/HyperRAM）才能用 |
 
-> 裸机版已在真板上运行（比特流加载到 FPGA SRAM、固件经 JTAG 引导）：110 MHz，SDRAM 全量 memtest 通过，
-> LAN 接电脑、WAN 接家用路由器，DHCP / DNS / NAT / 硬件快路径工作正常，下载速度与同一路由器下的 Wi-Fi
-> 持平（230–330 Mbit/s，受外网带宽限制）。代理协议的吞吐数据来自 Verilator 周期精确仿真。
+> 裸机版是作者家里每天在用的路由器：LAN 接电脑，WAN 接家用路由器，代理走机场节点（ss + simple-obfs）和自建 VPS
+> （SS 2022），规则由 Surge 配置生成（与 Surge 的判定逐条核对，见「从 Surge 配置生成」）。
+> 局域网实测（50 MiB，107.5 MHz）：Shadowsocks 下载 256–296、上传 328–353 Mbit/s，直连 NAT 544–670 Mbit/s；
+> 真实代理流量的瓶颈是机场线路（70–160 Mbit/s），不在板子上。
 
 ## 硬件：SoC
 
@@ -32,6 +33,7 @@ ping 和其他 IP 协议（GRE/ESP 等）走 NAT——LAN 的 IPv4 流量全部�
                  │                             │                                           │   无 DQM)
                  │      ┌──────────────────────┴──── AXI 仲裁（64 字节突发）──────┐         │
                  │  以太网 DMA ×2      ChaCha20-Poly1305 引擎  AES-GCM 引擎   DMA 拷贝引擎     │
+                 │  (+TSO)             X25519 引擎（CSR，15 个 DSP 脉动乘法）   XADC 温度监控   │
                  │  (收：零拷贝+校验和；(一次命令完成整个 AEAD) (AES-128/256) (任意对齐 memcpy) │
                  │   发：分散聚集+插校验和)  （加密引擎：任意字节对齐，源可以是分散的 pbuf 链）│
                  │   │  NAT 快路径：流表命中的 TCP 帧在两个 MAC 之间直接转发，不经过 CPU       │
@@ -53,10 +55,17 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
     lwIP 持有 pbuf 不会把接收饿死。8 KB 帧 FIFO 吸收突发，出错/溢出的帧整帧丢弃。
   * 发：分散聚集（每帧最多 8 段、任意字节对齐，直接从 lwIP 的 pbuf 链读），2 槽存储转发缓冲，
     硬件计算并插入 TCP/UDP 校验和（软件只填伪首部和）。
+  * **TSO**：一个大 TCP 段的每一帧都用同一个头部模板，引擎逐帧改写 IP 总长、IP ID、TCP 序号和 FIN/PSH，
+    并重算 IP 校验和、补上每帧的 TCP 长度。驱动每帧只剩两三次 CSR 写，发送路径的 CPU 开销减半（0.61 → 0.27 周期/字节）。
+  * 收包缓冲和 FIFO 按 MAC 配置：LAN 128 个缓冲 + 16 KB 帧 FIFO；WAN 512 个（正式版 `--wan-nbufs=1024`）
+    + 32 KB。WAN 上游会以千兆线速成串突发（Wi-Fi 聚合帧一次最多约 64 帧）。深度大于 128 的索引 FIFO 放进 block RAM。
+  * 每个 DMA 主设备轮换两个 AXI ID，因此同时有 2 个突发在途。VexiiRiscv 的 DMA 桥同一个 ID 只放行一个突发，
+    原来每个 64 字节突发都要等上一个的响应，RX 写内存的速度刚好只够千兆线速。
 * **加密引擎**有两个版本：`hw/crypto/chacha20poly1305.py`（带 8 KB 缓冲区，CPU 搬数据；给没有 DMA 口的
   VexRiscv）和 `hw/crypto/chacha20poly1305_dma.py`（DMA：AXI 突发读预取、写 FIFO、密钥流双缓冲、
   末尾字节掩码；"一次性"模式一条命令完成 INIT + 加/解密 + 求标签）。两者都对照 RFC 8439 测试向量和
-  随机长度/分段/随机总线延迟逐字节验证。
+  随机长度/分段/随机总线延迟逐字节验证。ChaCha 密钥流双缓冲（锁存当前块后立刻算下一块）；Poly1305 的进位
+  从 7 拍串行链改成两轮并行进位，每 16 字节块 11 周期；加法器标 `use_dsp`，由 Vivado 放进 DSP。
 * **AES-GCM 引擎**（`hw/crypto/aesgcm.py`、`aesgcm_dma.py`）：与 ChaCha20-Poly1305 引擎同样的命令模型和
   DMA 前端（INIT / AAD / UPDATE / FINAL，一次性模式）。AES 迭代实现，每周期一轮，轮密钥边算边用
   （AES-128 11 周期/块，AES-256 15 周期/块）；GHASH 每周期处理 8 位（16 周期/块），与下一块的读入重叠。
@@ -74,6 +83,13 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
   计数（固件据此判断活跃）；不命中的帧原样交给 CPU。流表由固件的 TCP NAT（见下）在连接建立后写入。
 * **DMA 拷贝引擎**（`hw/dmacopy.py`）：任意源/目的对齐的 memcpy，约 0.35–0.45 周期/字节；固件的
   `memcpy` 对 ≥128 字节的内存间拷贝自动使用它。
+* **X25519 引擎**（`hw/crypto/x25519.py`）：15 个 17 位肢，乘法是 15 个 DSP 的脉动链，后接进位 / 折叠
+  （2^255 = 19）流水级；寄存器堆 512×17 用一块 RAMB18；Montgomery 阶梯由微码执行，按标量位映射槽号完成交换，
+  恒定时间。一次标量乘固定 272869 周期，100 MHz 下 2.8 ms，软件实现要 65 ms，快 23 倍。固件开机先跑 RFC 7748
+  向量和软件对拍做自检，通过后 `pc_x25519()` 才改走硬件（`/version` 里有 `x25519` 字段）。
+* **DMA 总线交织**：10 个 DMA 主设备（两口收发、两个加密引擎的读写、拷贝引擎）经 LiteX `AXIArbiter` 的
+  interleave 模式共享一致性 DMA 口。AR/AW 按请求仲裁，响应按 ID 送回，不必等一个主设备的请求全部返回才换下一个。
+* **温度监控**：XADC（`S7SystemMonitor`），ADCCLK 分频按系统时钟计算（≤ 26 MHz）。
 * 时序：各 DMA 主设备的 AR/AW 都由寄存器驱动（命令先锁存再上总线，没有穿过 AXI 仲裁器的组合路径）；
   Poly1305 的系数先打一拍再进 DSP 乘法，5 路乘积求和分两级流水（每 16 字节块 15 周期）；AES-GCM 的
   密钥流启动信号也先打一拍再去驱动 S 盒 BRAM 地址。
@@ -83,24 +99,43 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
   `hw/crypto/test_aesgcm_dma.py`（随机源/目的/AAD 字节偏移、原地操作、随机切成 1–16 段的分散源，
   检查目的地址前后字节不被改写）。
 
-Vivado 2022.2 实现结果（xc7a50tfgg484-1，100 MHz，时序满足）：
+Vivado 2022.2 实现结果（xc7a50tfgg484-1，时序满足）：
 
 | 配置 | LUT | FF | BRAM | DSP | WNS |
 |---|---|---|---|---|---|
 | VexRiscv-SMP + 缓冲引擎（Linux 版） | 12061 (37%) | 10067 | 60/75 | 24 | +0.19 ns |
 | VexiiRiscv + 以太网 DMA + 加密 DMA + 拷贝引擎 | 17302 (53%) | 17557 | 56.5/75 | 24 | +0.24 ns |
 | 上一行 + AES-GCM 引擎 | 20849 (64%) | 19679 | 61.5/75 | 24 | +0.004 ns |
-| **上一行 + SPI Flash 主控（固件擦写 Flash；裸机版，当前）** | 21877 (67%) | 19882 | 61.5/75 | 24 | +0.085 ns |
+| 上一行 + SPI Flash 主控（固件擦写 Flash） | 21877 (67%) | 19882 | 61.5/75 | 24 | +0.085 ns |
+| + TSO、WAN 1024 缓冲、DMA 交织、X25519、DSP 化加法、XADC（100 MHz 串口版） | 27865 (85.5%) | 22718 | 73.5/75 | 75 | +0.094 ns |
+| **同上，107.5 MHz**（place 策略 `AltSpreadLogic_medium`） | 27303 (83.8%) | 22765 | 74/75 | 75 | +0.008 ns |
 
-AES 引擎的 S 盒地址来自寄存器，Vivado 把其中一部分放进了 BRAM（+5 块）。最差路径在 VexiiRiscv 的
-分支预测器里（与 AES 无关），逻辑变多后布局更挤，余量变小但仍满足。
+AES 引擎的 S 盒地址来自寄存器，Vivado 把其中一部分放进了 BRAM（+5 块）。最差路径一直在 VexiiRiscv 内部：
+late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的地址，共 14–16 级，约 2/3 是布线；与各加速器无关。
+110 MHz 试了 8 种布局策略都不收敛（最好 −0.18 ns），107.5 MHz 只有一种收敛。
+
+> **LiteX MMCM 的坑**：求解器只要求每个输出频率误差在 1% 以内，sys 时钟和 SDRAM 时钟可能落到不同的分频上。
+> 例如请求 107.69 MHz 时，得到 sys 107.30、SDRAM 108.52 MHz，比特流起不来。`hw/i9plus_router.py` 的 `_CRG`
+> 把 200 MHz IDELAY 时钟放在唯一能小数分频的 CLKOUT0 上，sys 和 SDRAM 时钟共用同一个整数分频，并在生成时断言这一点。
 
 ## 固件：裸机代理路由（`sw/baremetal/router`）
 
-* **lwIP 2.2.1**（NO_SYS），三个小补丁（`sw/baremetal/lwip-patches/`）：LAN 口进来的**任意目的地址**
-  TCP 都可以在本机终结，原始目的地址就是新 pcb 的本地地址（走代理、或要嗅探 SNI/Host 的连接）；其他主机的 UDP 交给一个
-  "兜底" UDP pcb（UDP/53 仍由 DNS 中继处理）；连接按四元组建哈希索引（含 TIME-WAIT），收包查找
-  不再遍历链表，上千条连接时新连接的建立开销不随连接数增长。
+* **lwIP 2.2.1**（NO_SYS），11 个补丁（`sw/baremetal/lwip-patches/`）：
+  * 0001–0005（透明拦截、索引、零拷贝）：
+    * LAN 口进来的**任意目的地址** TCP 都可以在本机终结，原始目的地址就是新 pcb 的本地地址（用于走代理、或要嗅探 SNI/Host 的连接）；
+    * 其他主机的 UDP 交给一个"兜底" UDP pcb（UDP/53 仍由 DNS 中继处理）；
+    * 连接按四元组建哈希索引（含 TIME-WAIT），上千条连接时建连开销不随连接数增长；
+    * 零拷贝 `tcp_write_ref`。
+  * 0006–0007：每个 pcb 单独的接收窗口上限（代理按 RTT 和吞吐自动把窗口加大到最多 2 MB，总预算 3 MB）；
+    GSO 段不做 IP 分片。
+  * 0008：**按对端 SACK 恢复丢包**。原来的 Reno 一窗丢多个包就只能等超时，然后整窗重发；而且 macOS 的重复 ACK
+    会缩窗口，根本不触发快速重传。现在按帧补发空洞（≤ 1 个 MSS，拷进新 pbuf，不受 TX 队列引用影响），
+    部分确认按 NewReno 处理，并检测"补发的段又丢了"。
+  * 0009–0011：乱序队列线性化：
+    * 和队尾连续的段直接合并；
+    * 记住队尾和上次插入的位置，重传按序号递增到达时几乎 O(1)；
+    * 补上空洞后按段边界逐段交付，不再整链重写 `tot_len`。
+    2 MB 窗口被丢包切成几百个洞时，原来 WAN 一步要 7–15 ms，又引发更多收包溢出。
 * **proxy-core**（`sw/proxy/core`，与 Linux 版共用的可移植 C 库）：
   * 可插拔协议接口 `pc_proto.h`：协议只是编解码器，不做 I/O、**不持有数据缓冲区**（会话几百字节）；
     下行按"步"在调用方的缓冲区里就地解码，会话可快照/恢复（发送队列满时撤销一次编解码）。
@@ -108,18 +143,32 @@ AES 引擎的 S 盒地址来自寄存器，Vivado 把其中一部分放进了 BR
 
     | `type` | 加密 / 说明 | TCP | UDP |
     |---|---|---|---|
-    | `ss` | chacha20-ietf-poly1305、aes-128-gcm、aes-256-gcm | ✓ | ✓（UDP 中继） |
+    | `ss` | chacha20-ietf-poly1305、aes-128-gcm、aes-256-gcm；`plugin: obfs`（simple-obfs http） | ✓ | ✓（UDP 中继） |
     | `ss` | 2022-blake3-aes-128-gcm / aes-256-gcm / chacha20-poly1305（单用户） | ✓ | ✓ |
     | `vmess` | AEAD 头（alterId 0）；cipher auto / aes-128-gcm / chacha20-poly1305 / none / zero | ✓ | ✓（走 TCP 流） |
     | `socks5` | 可选用户名密码 | ✓ | — |
     | `http` | CONNECT，可选 Basic 认证 | ✓ | — |
 
     VMess 和 SS 2022 带时间戳：固件用 SNTP 对时（`ntp-server`，默认 pool.ntp.org），对时前不建这两种会话。
-    TLS 类（Trojan、VLESS、vmess+tls/ws）还没有：需要 TLS 1.3 客户端。
-  * 密码学：ChaCha20-Poly1305、AES-GCM（软件 / FPGA 引擎，自动选择）、SHA-1/256、HMAC/HKDF、BLAKE3、
+    TLS 类（Trojan、VLESS、vmess+tls/ws）还没有：需要 TLS 1.3 客户端（记录层可用现有 AEAD 引擎，握手可用 X25519 引擎）。
+  * 密码学：ChaCha20-Poly1305、AES-GCM（软件 / FPGA 引擎，自动选择）、X25519（软件 / FPGA 引擎）、SHA-1/256、HMAC/HKDF、BLAKE3、
     SHAKE128、XChaCha20（HChaCha20）、MD5、CRC32、FNV-1a，全部对照公开向量或 Python 参考实现测试。
   * mihomo 风格 YAML 子集配置、规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH →
     代理名 / DIRECT / REJECT）、**TLS SNI / HTTP Host 嗅探**（按域名发给代理服务器，避开本地 DNS 污染）。
+* **分组与健康检查**（`probe.c`）：`select` / `url-test` / `fallback`。每轮检查 url-test / fallback 能选到的
+  出站，同时最多 4 个。检查方式：经协议编码发出 `GET <url>`，以收到第一个字节计延迟。url-test 选最快且活着的
+  （当前成员差距在 `tolerance` 内就不换），fallback 选第一个活着的。检查时机：WAN 起来 5 s 后、每个 `interval`、
+  换配置后、代理连接失败时。机场节点的域名共用一次 DNS 查询，每 10 分钟重查。
+* **代理链**（mihomo 的 `dialer-proxy`，也认 Surge 的 `underlying-proxy`；一层，只支持 TCP）：
+  * 链式出口的连接先经 lwIP 回环（127.0.0.1:7893）交给自己；
+  * 那边接受的"中转连接"按本地端口找到原连接，经 dialer（出口或分组的当前选择）连到链式代理的服务器，
+    域名交给中转节点去解析；
+  * 两段各有自己的协议会话，流控和撤销逻辑照常复用。
+  * 典型用法：AI 服务走"机场日本节点 → 日本家宽 ss"出口。
+* **温控**（`thermal.c`）：每 50 ms 读 XADC 结温，限值 `thermal-limit`（默认 80 °C）：
+  * 到限值后 CPU 按 50% 占空（WFI 睡眠）；
+  * 超过限值 5 °C 时降到 20%，并带 5 °C 迟滞；
+  * 硬件 NAT 快路径不受影响。
 * LAN：192.168.10.1/24，DHCP 服务（.100–.199），DNS 中继（发往任意地址的 53 端口也会被劫持并以原地址应答）。
 * WAN：DHCP 客户端，或配置里写静态地址。
 * **UDP**（`udp_proxy.c`）：按 LAN 源端口建流，按规则分流——直连走 NAT（每个 LAN 端口一个 WAN 端口，
@@ -196,13 +245,16 @@ rules:
    `make -C sw/baremetal/router BUILD_DIR=... CONFIG=my.yaml`。
 4. 运行中修改（不用重启）：控制接口 `http://192.168.10.1:9090`（mihomo REST API 的子集，配置里
    `secret:` 作为 Bearer token）。新配置立即用于新连接（正在进行的连接保持原样），并由固件写回 SPI
-   Flash（4 KiB 扇区擦除 + 页编程 + 回读校验），重启后仍然有效：
+   Flash（4 KiB 扇区擦除 + 页编程 + 回读校验，内容相同时不写），重启后仍然有效；`PUT /configs?save=false`
+   只装进内存（试配置用）。同名分组沿用原来的选择：
 
    ```bash
    H="Authorization: Bearer <secret>"
    curl -H "$H" http://192.168.10.1:9090/configs/raw > my.yaml          # 当前配置
    curl -H "$H" -X PUT --data-binary @my.yaml http://192.168.10.1:9090/configs   # 替换（规则、代理、组）
    curl -H "$H" -X PUT -d '{"name":"vps-vmess"}' http://192.168.10.1:9090/proxies/PROXY   # 切换组成员
+   curl -H "$H" http://192.168.10.1:9090/proxies/HK/delay                # 最近一次健康检查（并触发一轮）
+   curl -H "$H" http://192.168.10.1:9090/thermal                         # 温度、VCCINT、节流状态
    curl -H "$H" http://192.168.10.1:9090/connections                     # 当前连接
    curl -H "$H" -X DELETE http://192.168.10.1:9090/connections           # 断开全部（让新规则作用于所有连接）
    ```
@@ -212,8 +264,8 @@ rules:
 规则按 mihomo 语义"第一条命中"，但不再逐条比较：精确域名、域名后缀、IP-CIDR 前缀分别建哈希索引，
 匹配代价与规则条数无关（主机上 5 万条规则加载 37 ms、每次匹配 0.4 µs）。支持 `DOMAIN`、
 `DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`DST-PORT`、`NETWORK`、`GEOIP`、
-`GEOSITE`、`RULE-SET`、`MATCH`，以及 `select` 型 `proxy-groups`（url-test/fallback 先按 select 处理）；
-不认识的规则（AND/OR、PROCESS-NAME…）跳过并计数。
+`GEOSITE`、`RULE-SET`、`MATCH`，以及 `select` / `url-test` / `fallback` 型 `proxy-groups`（load-balance、relay
+按 select 处理）；不认识的规则（AND/OR、PROCESS-NAME…）跳过并计数。
 
 内联规则放在内存里；大规则集（国家 IP 段、GEOSITE、rule-providers 的列表）放在 **SPI Flash** 里原地查找，
 不占内存、不占 FPGA 逻辑：板上 16 MB Flash 只用了约 2.3 MB，0x800000 起 7 MB 给规则数据库。
@@ -226,6 +278,30 @@ scripts/board.sh ruledb ruledb.bin           # 写到 Flash 0x800000
 
 数据库格式见 `sw/proxy/core/pc_ruledb.h`：IP 段合并成有序区间（二分查找），域名集是开放寻址哈希表
 （逐级查后缀），一次查询只读几个字。
+
+### 从 Surge 配置生成
+
+`scripts/surge_router.py` 把 Surge（macOS）正在用的配置转成路由器的配置和规则数据库：
+
+```bash
+surge-cli --raw policy-group list > groups.json         # 各分组的成员和当前选择
+scripts/surge_router.py ~/Library/Application\ Support/Surge/Profiles/<配置>.conf groups.json out/ [keep.json]
+#  -> out/config-surge.yaml（Flash 0xF00000）+ out/ruledb-surge.bin（Flash 0x800000，两者要一起换）
+```
+
+* **规则**：
+  * 按 `[Rule]` 原顺序转换。连续的、出口相同的 RULE-SET 合成数据库里的一个规则集，它们的 DOMAIN-KEYWORD 放在前面。
+  * 列表直接取自 Surge 的 External Resource 缓存，内容和 Surge 用的完全一样。
+  * PROCESS-NAME、URL-REGEX、IP-CIDR6 丢弃，并报告数量。
+* **分组**：
+  * select 组变成它的当前选择（逐层展开）；`keep.json` 里列出的组保留为路由器分组，可通过控制接口切换。
+  * url-test / fallback 组保留原类型，成员只留路由器有的节点。
+  * 订阅里每个地区挑几个 1x 节点，组成地区 url-test 组。
+  * 带 `underlying-proxy` 的代理变成代理链。
+* **核对**：`scripts/surge_compare.py` 从每个列表抽出域名、后缀和关键字，加上常用网站，先解析出地址，再分别用
+  `surge-cli rule match` 和与固件同一份代码的 `sw/proxy/test/route_check.c` 判定，比较两边的出口。
+  作者的配置 512 个名字中 509 个相同，剩下 3 个是两边 DNS 拿到的 CDN 地址不同。
+  解析不了的名字不能拿来比：Surge 对它们按 `dns-failed` 走 FINAL。
 
 ## 性能（仿真实测，周期精确，换算到 100 MHz）
 
@@ -291,9 +367,33 @@ SS 路径上 `memcpy` 原来占 CPU 采样的约 11%，现在不再出现；剩�
 紧接着开始的下一次传输，曾让直连的测量值低了约 20%，现在只扫一遍。VMess 的结果还包含建连时的头部
 密钥派生（嵌套 HMAC-SHA256，软件实现），受宿主负载影响波动更大（±15%）。
 
-110 MHz：真板验证通过（`--sys-clk-freq=110e6 --vexii-extra=--relaxed-btb`，Vivado place 策略
-`ExtraNetDelay_high`，WNS +0.007 ns），SDRAM 自动用 CL=3，BIOS 相位扫描窗口 42/63 步（240°），
-memtest 全过，内存写 82 / 读 90 MiB/s。上表按周期计数，110 MHz 下 CPU 受限的部分再快 10%。
+之后又在共用收发路径（输入队列、等加密引擎时收帧）、引擎（密钥流双缓冲、读 FIFO 64 拍、Poly1305 并行进位）
+和 DMA 总线（交织）上继续优化。完整回归的非剖析固件结果（1 MB，100 MHz）如下：
+
+| 出站 | 下载 / 上传（Mbit/s） |
+|---|---|
+| Shadowsocks chacha20-ietf-poly1305 | **252.7 / 264.1** |
+| Shadowsocks aes-256-gcm | 244.5 / 232.3 |
+| VMess chacha20-poly1305 | 178.3 / — |
+| VMess aes-128-gcm | 203.9 / — |
+| 直连（经代理终结） | 326.5 |
+| 直连 NAT | 741 / 750 |
+
+### 真板实测（107.5 MHz，JTAG 加载的测试比特流 + 同源固件）
+
+| 路径 | 下载（Mbit/s） | 上传（Mbit/s） |
+|---|---|---|
+| 直连 NAT（硬件快路径） | 544 / 596 | 670 / 657 |
+| Shadowsocks chacha20-ietf-poly1305 | 256 / 272 | 353 / 349 |
+| Shadowsocks aes-256-gcm | 296 / 292 | 331 / 328 |
+
+* 测法：50 MiB × 2 轮；服务端（shadowsocks-rust + HTTP，`scripts/board_bench.py`）在同一个家庭网络里，
+  经 Wi-Fi 接入，所以 NAT 这一项也就是这条链路的上限。
+* 机场节点（Cloudflare 25 MB）：TW 150、HK 124、JP 121、SG 86、US 69 Mbit/s。真实代理流量的瓶颈在线路上，
+  本地 ss 下载时 CPU 约 40% 空闲。
+* 剖析：TSO 让每字节 CPU 开销从约 3.9 降到 2.7 周期；WAN 1024 缓冲让 RX 复制（memcpy）从 20% 降到约 1%。
+* 频率：110 MHz 时序不收敛（见上）；107.5 MHz 的 SDRAM 用 CL=3、MMCM 开机动态相位校准；
+  100 MHz 版 WNS 余量最大，作为保底。
 
 ## 目录
 
@@ -307,21 +407,23 @@ hw/axidma.py                 AXI 突发读/写主设备（各 DMA 引擎共用�
 hw/ethdma.py                 以太网 MAC + DMA + 校验和卸载（test_ethdma.py）
 hw/dmacopy.py                DMA 拷贝引擎（test_dmacopy.py）
 hw/natfast.py                NAT 快路径：硬件 TCP 流表 + 改写转发（test_natfast.py）
-hw/crypto/                   ChaCha20-Poly1305 引擎（缓冲版 / DMA 版）、AES-GCM 引擎、任意对齐 / 分散聚集
-                             DMA 前端（realign.py）+ Python 参考实现 + 测试
+hw/crypto/                   ChaCha20-Poly1305 引擎（缓冲版 / DMA 版）、AES-GCM 引擎、X25519 引擎（x25519.py）、
+                             任意对齐 / 分散聚集 DMA 前端（realign.py）+ Python 参考实现 + 测试
 sim/sim_router.py            Verilator 仿真 SoC（同 CPU/同内存映射；两个 MAC 背靠背或接 TAP）
 sw/proxy/core/               proxy-core：加密、AEAD 后端、协议插件、配置/规则/嗅探
 sw/proxy/linux/proxyd.c      Linux 版透明代理（epoll + nftables 重定向）
 sw/proxy/test/               主机单元测试（run_unit.sh）、x86 端到端（proxyd / udp_check ↔ ssserver、sing-box）、仿真端到端
-sw/baremetal/router/         裸机代理路由固件（lwIP + 驱动 + DHCP/DNS + TCP/UDP 代理 + TCP/ICMP NAT + SNTP）
+sw/baremetal/router/         裸机代理路由固件（lwIP + 驱动 + DHCP/DNS + TCP/UDP 代理 + TCP/ICMP NAT + SNTP
+                             + 健康检查 probe.c + 温控 thermal.c + X25519 驱动）
 sw/baremetal/bench/          基准固件
-sw/baremetal/lwip-patches/   lwIP 透明拦截补丁
+sw/baremetal/lwip-patches/   lwIP 补丁（透明拦截、索引、零拷贝、窗口、SACK 恢复、乱序队列）
 sw/buildroot/                Linux 版：Buildroot 外部树（内核配置、OpenSBI 补丁、路由脚本）
 sw/bootimg/, sw/dts/         Linux 版：linux.bin 加载器、设备树生成
 docs/WHITEPAPER.md           设计白皮书
 env/                         构建容器、测试容器、Vivado 包装（Debian 13 缺 libtinfo5）、依赖版本锁 deps.lock
 scripts/                     同步、板端烧写 / 引导（board.sh）、JTAG 控制台记录（term.py）、仿真测试脚本、
-                             规则数据库生成（mkruledb.py）、分析器报告（prof_report.py）
+                             规则数据库生成（mkruledb.py）、分析器报告（prof_report.py、prof_lines.py）、
+                             真板基准（board_bench.py）、Surge 配置转换与核对（surge_router.py、surge_compare.py）
 ```
 
 ## 构建与验证（构建机：Linux x86-64 + Docker，Vivado 2022.2）
@@ -352,7 +454,9 @@ E2E_CPU=vexii scripts/sim-e2e.sh                                              # 
 ## 烧写（接板子的电脑上）
 
 Flash 布局：`0x000000` 比特流，`0x400000` 固件（BIOS flashboot 格式：长度 + CRC32 + 镜像），
-`0xF00000` 配置（可选）。
+`0x800000` 规则数据库（7 MB，可选），`0xF00000` 配置（可选；`#i9cfg` 开头、NUL 结尾）。固件里另外编进一份
+全部直连的配置（`CONFIG=config-direct.yaml`）：Flash 里的配置缺失或解析失败时退回到它。
+脱机运行要用串口控制台版（`--console=serial`）：JTAG UART 没有终端读的时候，BIOS 的输出会卡住。
 
 ```bash
 scripts/board.sh fetch      # 从构建机取 build/images/*
@@ -382,19 +486,19 @@ CABLE=ft2232 CONSOLE=jtag scripts/board.sh boot      # 比特流进 SRAM + 串�
 
 ## 已知限制 / 下一步
 
-* 实板进度：SDRAM（I9SDRPHY `rdly=1` + IOB 打包 + MMCM 开机动态相位校准；100 MHz 窗口 50/84 步 ≈ 5.95 ns，
-  110 MHz 窗口 42/63 步）与裸机路由固件已在真板通过全量 Memtest；两个 RGMII 千兆口接网线实测通过
-  （DHCP、DNS、直连 NAT + 硬件快路径）。代理协议（SS / VMess）还没有在真板上对真实服务器测吞吐。
-  Flash 里还是旧版本（真板测试都是加载到 SRAM）。
+* 实板进度：从 Flash 启动、日常使用。SDRAM 用 I9SDRPHY `rdly=1` + IOB 打包 + MMCM 开机动态相位校准
+  （100 MHz 窗口 50/84 步 ≈ 5.95 ns）。代理（SS / SS 2022 / simple-obfs）已对真实服务器验证，包括代理链、
+  健康检查、温控和 X25519 自检；VMess 只在仿真里对 sing-box 测过。
 * 协议：Trojan / VLESS / vmess+tls 需要 TLS 1.3 客户端（X25519 + HKDF + 现有 AEAD 引擎，可按
   `pc_proto.h` 接入）；ws/grpc 传输、SS 插件、SS 2022 多用户没有。REALITY / XTLS-Vision、
   QUIC 系（Hysteria2/TUIC）在这块板子上不现实。
 * SOCKS5 / HTTP 出站不转发 UDP；UDP 规则按 IP 或 DNS 记录的域名匹配（不嗅探 QUIC 的 SNI）。
 * 不做 IPv6；traceroute 之类依赖 ICMP 差错报文的工具看不到中间跳（TCP/UDP 在路由器终结）。
-* 代理吞吐（100 MHz 下 SS 约 100–110 Mbit/s、VMess 约 80–90 Mbit/s，110 MHz 再快约 10%）受限于单颗
-  CPU 跑 lwIP，而不是 FPGA 资源；能按域名/规则在 SYN 上判定的直连走 NAT 硬件快路径，不受此限。主频已到
-  110 MHz（VexiiRiscv 自身约 112 MHz 封顶）。下一步：不再忙等加密引擎（与 CPU 并行），再往后是第二颗
-  CPU 核或硬件 TSO/LRO。
+* 代理吞吐（真板 SS 约 250–300 Mbit/s）受限于单颗 CPU 跑 lwIP，以及唯一一颗 32 位 SDR SDRAM 的带宽
+  （代理每 1 MB 净荷要搬 4 MB 以上）。能按域名 / 规则在 SYN 上判定的直连走 NAT 硬件快路径，不受此限。
+* 主频卡在 VexiiRiscv 的 late-ALU 分支 → 取指路径上，要再提频得改 CPU 流水线（分支晚一拍跳转）。
+  BRAM 已 74/75，放不下更大的 I$（32 KB 时代理和直连都能快 6–9%）。
+* 代理链只支持一层、只支持 TCP；链式出口不转发 UDP（QUIC 会退回 TCP）。
 * 仿真器宿主侧（LiteX 的 C 仿真模块）在开启 ASLR 时偶发 SIGBUS，测试脚本用 `setarch -R` 规避。
 
 ## 许可

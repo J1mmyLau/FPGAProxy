@@ -2,9 +2,9 @@
 # Inside the test container (root, NET_ADMIN): run the simulated router and test it.
 MB="${1:-1}"
 CONNS="${2:-1000}"
-ONLY="${3:-}"          # "conc" / "nat": boot, then only the concurrency / DIRECT-by-NAT tests.
+ONLY="${3:-}"          # "conc" / "nat" / "perf" / "thermal" / "loss" / "chain": boot, then only those tests.
 ulimit -n 65536        # Servers and clients of the concurrency test (thousands of sockets).
-GW=/w/build/sim-e2e-${E2E_CPU:-vexriscv}/gateware
+GW=/w/build/sim-e2e-${E2E_CPU:-vexriscv}${E2E_TAG:-}/gateware
 W=/tmp/e2e; mkdir -p $W/www; cd $W
 : > $W/console.log
 fail=0
@@ -53,6 +53,42 @@ PY
 W_ ssserver -U -s 10.0.0.1:8388 -m chacha20-ietf-poly1305 -k i9-test-password --timeout 7200 --tcp-keep-alive 7200 > $W/ss.log 2>&1 &
 W_ ssserver -U -s 10.0.0.1:8390 -m aes-256-gcm -k i9-test-password > $W/ssaes.log 2>&1 &
 W_ ssserver -U -s 10.0.0.1:8389 -m 2022-blake3-chacha20-poly1305 -k AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8= > $W/ss22.log 2>&1 &
+# simple-obfs http server (as obfs-server does it): request header stripped (GET + Upgrade:
+# websocket required), "101 Switching Protocols" back, then the stream to ssserver.
+W_ ssserver -s 10.0.0.1:8392 -m aes-128-gcm -k i9-test-password --timeout 7200 > $W/ssobfs.log 2>&1 &
+# Chained proxy's server (reached only through ss1: "dialer-proxy").
+W_ ssserver -s 10.0.0.1:8393 -m aes-128-gcm -k i9-home-password --timeout 7200 > $W/sshome.log 2>&1 &
+W_ python3 - > $W/obfs.log 2>&1 <<'PY' &
+import socket, threading
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    try: b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def serve(c):
+    h = b""
+    while b"\r\n\r\n" not in h:
+        d = c.recv(4096)
+        if not d or len(h) > 8192: c.close(); return
+        h += d
+    head, body = h.split(b"\r\n\r\n", 1)
+    if not head.startswith(b"GET ") or b"\r\nUpgrade: websocket\r\n" not in head + b"\r\n":
+        print("error: bad obfs request", head[:100], flush=True); c.close(); return
+    s = socket.create_connection(("10.0.0.1", 8392))
+    c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nServer: nginx/1.13.4\r\nUpgrade: websocket\r\n"
+              b"Connection: Upgrade\r\nSec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    if body: s.sendall(body)
+    threading.Thread(target=pipe, args=(s, c), daemon=True).start()
+    pipe(c, s)
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(("10.0.0.1", 8391)); l.listen(64)
+while True:
+    c, _ = l.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+PY
 cat > $W/sb.json <<'JSON'
 {"log": {"level": "warn"},
  "inbounds": [
@@ -141,7 +177,7 @@ d.sendto(q, ("192.168.10.1", 53)); ip = socket.inet_ntoa(d.recvfrom(512)[0][-4:]
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(120)
 ok = 0
 for i in range(n):
-    m = os.urandom(random.randint(1, 1400))
+    m = os.urandom(random.randint(1, 1200))  # SS2022 replies add ~80 B; servers set DF (EMSGSIZE above the MTU).
     s.sendto(m, (ip, 5353))
     try:
         r, a = s.recvfrom(4096)
@@ -164,14 +200,124 @@ print(socket.inet_ntoa(d.recvfrom(512)[0][-4:]))" 2>&1)
     console | grep -aq "perf: dl.nat.test DIRECT-NAT" && ok "DIRECT by NAT: not through the proxy (perf: DIRECT-NAT)" || bad "no DIRECT-NAT flow"
 }
 if [ "$ONLY" = nat ]; then nat_tests; fi
-if [ "$ONLY" != conc ] && [ "$ONLY" != nat ]; then
+chain_tests() {
+    # Chained outbounds: home (dialer-proxy: ss1) and home2 (through the group SEL -> ss1): the
+    # router's connection to the chained proxy goes through the loopback and is relayed by ss1.
+    r=$($C http://203.0.113.27/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via chained proxy (home, dialer-proxy ss1)" || bad "chain: '$r'"
+    r=$($C http://203.0.113.28/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via chained proxy (home2, dialer-proxy group SEL -> ss1)" || bad "chain via group: '$r'"
+    $C -o $W/blob.chain http://203.0.113.27/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.chain && ok "${MB} MB download through the chain intact" || bad "chain download"
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.27/upload -H "Host: 10.0.0.1")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through the chain (md5 verified)" || bad "chain upload: '$r'"
+    sleep 3
+    console | grep -aq "perf: 10.0.0.1 ss1 " && console | grep -aq "perf: 10.0.0.1 home " \
+        && ok "chain: two connections (home -> loopback, hop -> ss1)" || bad "chain: no home / ss1 hop perf lines"
+}
+if [ "$ONLY" = chain ]; then chain_tests; fi
+# Thermal protection: the die temperature (XADC; in simulation a stand-in register the firmware
+# sets through PUT /thermal) and the throttling states with their hysteresis (limit 80 C).
+thermal_tests() {
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r t slept
+    A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
+    st() { A $API/thermal | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p'; }
+    T() { A -X PUT -d "{\"temperature\":$1}" -o /dev/null -w '%{http_code}' $API/thermal; }
+    r=$(A $API/thermal)
+    echo "$r" | grep -q '"temperature":45\.' && echo "$r" | grep -q '"state":"normal"' \
+        && ok "thermal: die temperature and VCCINT reported (GET /thermal: $r)" || bad "thermal: $r"
+    r=$(T 77); [ "$r" = 204 ] && [ "$(st)" = warm ] && ok "thermal: 77 C -> warm (logged, no throttling)" || bad "thermal 77: $r $(st)"
+    T 83 > /dev/null; [ "$(st)" = throttled ] && ok "thermal: 83 C -> throttled" || bad "thermal 83: $(st)"
+    t=$($C -w '%{time_total}' -o $W/blob.hot http://10.0.0.1/blob)
+    cmp -s www/blob $W/blob.hot && ok "thermal: ${MB} MB download while throttled intact (${t} s real time)" || bad "thermal: throttled download"
+    slept=$(A $API/thermal | sed -n 's/.*"sleptMs":\([0-9]*\).*/\1/p')
+    [ "${slept:-0}" -gt 0 ] && ok "thermal: the CPU slept ${slept} ms (WFI) while throttled" || bad "thermal: no sleep (${slept})"
+    T 88 > /dev/null; [ "$(st)" = critical ] && ok "thermal: 88 C -> critical" || bad "thermal 88: $(st)"
+    T 82 > /dev/null; [ "$(st)" = critical ] && ok "thermal: 82 C stays critical (hysteresis: below 80 C to leave)" || bad "thermal 82: $(st)"
+    T 78 > /dev/null; [ "$(st)" = throttled ] && ok "thermal: 78 C -> throttled" || bad "thermal 78: $(st)"
+    T 72 > /dev/null; [ "$(st)" = warm ] && ok "thermal: 72 C -> warm" || bad "thermal 72: $(st)"
+    T 45 > /dev/null; [ "$(st)" = normal ] && ok "thermal: 45 C -> normal" || bad "thermal 45: $(st)"
+    console | grep -aq "thermal: 83.0 C: warm -> throttled" && ok "thermal: state changes logged" || bad "thermal: no log line"
+}
+if [ "$ONLY" = thermal ]; then thermal_tests; fi
+# Losses: 2% of the router's full-size TCP segments dropped on their way to the peer (tc on the
+# ingress of the LAN host and of the WAN side): the router's TCP is the sender that recovers, from
+# the peers' SACKs (fast recovery, lwip-patches/0008). Only data segments of 1024..2047 bytes: a
+# lost SYN-ACK or tail would wait for a retransmission time-out, minutes of real time here.
+loss_tests() {
+    local t r m
+    m=$(md5sum < www/blob | cut -d' ' -f1)
+    # lossy <dev> <ingress|egress> <sport|dport> <port>: every 50th such segment (1 KB or more) is
+    # dropped (deterministic: runs of different firmware compare).
+    lossy() {
+        $NS tc filter add dev $1 $2 protocol ip prio 1 u32 match ip protocol 6 0xff \
+            match ip $3 $4 0xffff match u16 0x0400 0xfc00 at 2 action gact pass random determ drop 50
+    }
+    loss_round() {  # loss_round <whose segments>: the four transfers.
+        t=$($C -w '%{time_total}' -o $W/blob.l1 http://10.0.0.1/blob)
+        cmp -s www/blob $W/blob.l1 && ok "loss 2% of $1: ${MB} MB download DIRECT intact (${t} s real time)" || bad "loss ($1): DIRECT download"
+        t=$($C -w '%{time_total}' -o $W/blob.l2 http://203.0.113.10/blob -H "Host: 10.0.0.1")
+        cmp -s www/blob $W/blob.l2 && ok "loss 2% of $1: ${MB} MB download through ss1 intact (${t} s real time)" || bad "loss ($1): ss1 download"
+        r=$($C -w ' %{time_total}' -X POST --data-binary @www/blob http://10.0.0.1/upload)
+        [ "${r% *}" = "$m" ] && ok "loss 2% of $1: ${MB} MB upload DIRECT (md5 verified, ${r#* } s real time)" || bad "loss ($1): DIRECT upload: '$r'"
+        r=$($C -w ' %{time_total}' -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1")
+        [ "${r% *}" = "$m" ] && ok "loss 2% of $1: ${MB} MB upload through ss1 (md5 verified, ${r#* } s real time)" || bad "loss ($1): ss1 upload: '$r'"
+        echo "    segments dropped: LAN $(tc -s filter show dev tap0 $2 | grep -o 'dropped [0-9]*' | head -1), WAN $(W_ tc -s filter show dev tap1 $2 | grep -o 'dropped [0-9]*' | tr '\n' ' ')"
+    }
+    tc qdisc add dev tap0 clsact; W_ tc qdisc add dev tap1 clsact
+    # What the router sends (to the client in downloads, to the server in uploads): its
+    # retransmissions (SACK recovery).
+    NS= lossy tap0 ingress sport 80; NS=W_ lossy tap1 ingress dport 80; NS=W_ lossy tap1 ingress dport 8388
+    loss_round "what the router sends" ingress
+    tc filter del dev tap0 ingress; W_ tc filter del dev tap1 ingress
+    # What the router receives (from the server in downloads, from the client in uploads): its
+    # out-of-order queue and SACKs. (One segment per packet: tc sees the TAPs' egress before GSO
+    # splits the senders' 64 KB packets.)
+    ip link set tap0 gso_max_segs 1; W_ ip link set tap1 gso_max_segs 1
+    NS= lossy tap0 egress dport 80; NS=W_ lossy tap1 egress sport 80; NS=W_ lossy tap1 egress sport 8388
+    loss_round "what the router receives" egress
+    ip link set tap0 gso_max_segs 65535; W_ ip link set tap1 gso_max_segs 65535
+    tc qdisc del dev tap0 clsact; W_ tc qdisc del dev tap1 clsact
+}
+if [ "$ONLY" = loss ]; then loss_tests; fi
+# Throughput only (E2E_ONLY=perf): the transfers one after the other; with a profiling build, each
+# waits for the profile dump of the previous one (printed after its "perf:" line).
+settle() {
+    if console | grep -aq "^phase:"; then
+        n=$(console | grep -ac "^phase:")
+        for i in $(seq 1 150); do [ "$(console | grep -ac "^phase:")" -gt "$n" ] && break; sleep 2; done
+    else sleep 5; fi
+}
+if [ "$ONLY" = perf ]; then
+    for t in "20 vm1" "25 vmaes" "10 ss1" "24 ssaes"; do
+        set -- $t
+        t=$($C -w '%{time_total}' -o $W/blob.$2 http://203.0.113.$1/blob -H "Host: 10.0.0.1")
+        cmp -s www/blob $W/blob.$2 && ok "${MB} MB download through $2 intact (${t} s real time)" || bad "$2 download"
+        settle
+    done
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ss1 (md5 verified)" || bad "ss1 upload: '$r'"
+    settle
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ssaes (md5 verified)" || bad "ssaes upload: '$r'"
+    settle
+    $C -o $W/blob.direct http://10.0.0.1/blob; cmp -s www/blob $W/blob.direct && ok "${MB} MB download DIRECT intact" || bad "direct download"
+    settle
+    nat_tests
+    settle
+fi
+if [ "$ONLY" != conc ] && [ "$ONLY" != nat ] && [ "$ONLY" != perf ] && [ "$ONLY" != thermal ] && [ "$ONLY" != loss ] && [ "$ONLY" != chain ]; then
 # Clock-dependent protocols first (the simulated clock runs far slower than the servers' clocks).
 r=$($C http://203.0.113.20/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via VMess (AEAD, chacha20-poly1305) -> sing-box" || bad "vmess: '$r'"
 r=$($C http://203.0.113.21/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks 2022 (blake3-chacha20) -> ssserver" || bad "ss2022: '$r'"
+r=$($C http://203.0.113.26/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks + simple-obfs http (aes-128-gcm) -> obfs server -> ssserver" || bad "ss obfs: '$r'"
 r=$(udp a.udp-vm.test 10); [ "$r" = 10 ] && ok "UDP via VMess (over its TCP stream): 10/10 echoed" || bad "udp vmess: $r/10"
 r=$(udp a.udp-ss22.test 10); [ "$r" = 10 ] && ok "UDP via Shadowsocks 2022: 10/10 echoed" || bad "udp ss2022: $r/10"
 $C -o $W/blob.vm http://203.0.113.20/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vm && ok "${MB} MB download through VMess intact" || bad "vmess download"
 $C -o $W/blob.vmaes http://203.0.113.25/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vmaes && ok "${MB} MB download through VMess aes-128-gcm (AES-GCM engine) intact" || bad "vmess aes download"
+# (Not clock-dependent: after the VMess / SS 2022 tests, whose timestamps the slow simulated
+# clock would otherwise push out of the servers' windows.)
+$C -o $W/blob.obfs http://203.0.113.26/blob -H "Host: 10.0.0.1"
+cmp -s www/blob $W/blob.obfs && ok "ss + obfs: ${MB} MB download intact" || bad "ss obfs: download"
+r=$($C -X POST --data-binary @www/blob http://203.0.113.26/upload -H "Host: 10.0.0.1")
+[ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "ss + obfs: ${MB} MB upload (md5 verified)" || bad "ss obfs: upload '$r'"
 $C -o $W/blob.ssaes http://203.0.113.24/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.ssaes && ok "${MB} MB download through Shadowsocks aes-256-gcm (AES-GCM engine) intact" || bad "ss aes download"
 r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1")
 [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Shadowsocks aes-256-gcm (md5 verified)" || bad "ss aes upload: '$r'"
@@ -206,6 +352,7 @@ r=$($C -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0
 [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Shadowsocks (md5 verified by the server)" || bad "upload: '$r'"
 $C -o $W/blob.direct http://10.0.0.1/blob; cmp -s www/blob $W/blob.direct && ok "${MB} MB download DIRECT intact" || bad "direct download"
 nat_tests
+chain_tests
 pids=""; for i in 1 2 3 4 5 6; do $C http://203.0.113.$i/hello.txt -H "Host: 10.0.0.1" > $W/par$i & pids="$pids $!"; done
 wait $pids
 n=$(cat $W/par* | grep -c hello); [ "$n" = 6 ] && ok "6 parallel proxied connections" || bad "parallel $n/6"
@@ -222,6 +369,20 @@ r=$($C http://203.0.113.30/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && o
 r=$(A -X PUT -d '{"name":"REJECT"}' -o /dev/null -w '%{http_code}' $API/proxies/SEL)
 $C http://203.0.113.30/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "group switch not applied" || ok "group switched to REJECT at run time (PUT /proxies/SEL: $r)"
 A -X PUT -d '{"name":"ss1"}' $API/proxies/SEL
+# url-test / fallback: the router checks their members through the proxies (ssdead: nothing listens).
+for i in $(seq 1 60); do
+    r=$(A $API/proxies)
+    echo "$r" | grep -q '"ssdead":{[^}]*"alive":false' && echo "$r" | grep -q '"ss1":{[^}]*"alive":true' && break
+    sleep 10
+done
+echo "$r" | grep -q '"ssdead":{[^}]*"alive":false' && ok "health checks: outbound without a server marked dead" || bad "probe dead: $r"
+now=$(echo "$r" | python3 -c 'import json,sys; d=json.load(sys.stdin)["proxies"]; h=lambda n: (d[n].get("history") or [{}])[-1].get("delay"); print(d["AUTO"]["type"], d["AUTO"]["now"], d["FB"]["type"], d["FB"]["now"], "ss1", h("ss1"), "ssobfs", h("ssobfs"), "ssaes", h("ssaes"), "ms")')
+echo "    $now"
+case "$now" in "URLTest ss1 Fallback ssaes "*|"URLTest ssobfs Fallback ssaes "*) ok "url-test -> member alive with the lowest delay, fallback -> first alive (ssaes)";; *) bad "auto groups: $now";; esac
+r=$($C http://203.0.113.31/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "url-test group routes through its pick" || bad "url-test route: '$r'"
+r=$($C http://203.0.113.32/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "fallback group routes through ssaes" || bad "fallback route: '$r'"
+r=$(A -o /dev/null -w '%{http_code}' $API/proxies/ssdead/delay); [ "$r" = 408 ] && ok "API: /proxies/ssdead/delay -> 408 Timeout" || bad "delay api dead: $r"
+r=$(A $API/proxies/AUTO/delay); echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/AUTO/delay $r" || bad "delay api: $r"
 r=$($C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "before reload: 203.0.113.42 -> MATCH ss1" || bad "pre-reload: '$r'"
 A $API/configs/raw > $W/cfg.yaml
 sed 's/^rules:$/rules:\n  - IP-CIDR,203.0.113.42\/32,REJECT/' $W/cfg.yaml > $W/cfg2.yaml
@@ -229,7 +390,12 @@ r=$(A -X PUT --data-binary @$W/cfg2.yaml $API/configs); echo "    PUT /configs -
 echo "$r" | grep -q '"saved":true' && ok "configuration replaced through the API and written to SPI flash (erase + program + verify)" || bad "reload: $r"
 $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "new rule not applied" || ok "new rule applies to new connections right away"
 r=$(A $API/configs); echo "$r" | grep -q '"generation":2' && ok "API: configuration generation 2" || bad "configs: $r"
+r=$(A -X PUT --data-binary @$W/cfg.yaml "$API/configs?save=false"); echo "    PUT /configs?save=false -> $r"
+echo "$r" | grep -q '"generation":3.*"saved":false' && $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" | grep -q hello \
+    && ok "configuration tried without saving (?save=false): installed, flash untouched" || bad "save=false: $r"
 r=$(A -o /dev/null -w '%{http_code}' -X DELETE $API/connections); [ "$r" = 204 ] && ok "API: close all connections" || bad "delete connections: $r"
+thermal_tests
+loss_tests
 fi
 
 # Concurrency: CONNS connections through Shadowsocks, all open at once (the server answers only
@@ -272,14 +438,14 @@ PY
 fi
 sleep 5
 echo "---- firmware perf (cycles -> 100 MHz SoC)"
-console | grep -a "perf:" | while read -r _ host ob _ up _ _ down _ _ kc _; do
-    awk -v h="$host" -v o="$ob" -v u="$up" -v d="$down" -v k="$kc" 'BEGIN {
+console | grep -a "perf:" | tr -d '\r' | while read -r _ host ob _ up _ _ down _ _ kc _ rest; do
+    awk -v h="$host" -v o="$ob" -v u="$up" -v d="$down" -v k="$kc" -v r="$rest" 'BEGIN {
         b = (u > d ? u : d); s = k * 1000 / 100e6;
-        printf "    %-10s %-7s %8d B in %7.1f ms @100MHz -> %6.1f Mbit/s\n", h, o, b, s * 1000, b * 8 / s / 1e6 }'
+        printf "    %-10s %-7s %8d B in %7.1f ms @100MHz -> %6.1f Mbit/s %s\n", h, o, b, s * 1000, b * 8 / s / 1e6, r }'
 done
-console | grep -a "stat:\|proxy:\|proxy ends:\|udp:\|memguard" | tail -5 | sed 's/^/    /'
+console | grep -a "stat:\|proxy:\|proxy ends:\|tcp losses:\|udp:\|memguard" | tail -6 | sed 's/^/    /'
 echo "---- connection errors"; console | grep -a "failed\|error\|unresolved\|TRAP" | sort | uniq -c | head
-grep -ih "error\|failed" $W/ss.log $W/ss22.log $W/ssaes.log $W/sb.log $W/hold.log | head -5
+grep -ih "error\|failed" $W/ss.log $W/ss22.log $W/ssaes.log $W/ssobfs.log $W/obfs.log $W/sb.log $W/hold.log | head -5
 [ -f $W/gdb.log ] && { echo "---- gdb"; grep -a -A25 "signal\|SIG" $W/gdb.log | head -40; }
 cp $W/console.log /out/console.log 2>/dev/null
 [ $fail = 0 ] && echo "RESULT: ALL PASS" || { echo "RESULT: FAIL"; console | tail -20; }

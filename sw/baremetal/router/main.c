@@ -23,6 +23,7 @@
 #include "lwip/apps/sntp.h"
 #include "netif_liteeth.h"
 #include "router.h"
+#include "thermal.h"
 #include "pc_aead.h"
 #include "pc_hw_regs.h"
 #include "pc_ruledb.h"
@@ -169,16 +170,46 @@ static void wan_status(struct netif *n) {
     }
 }
 
+/* Frames taken per MAC per main-loop pass. A pass (proxy pumping included) can take a few hundred
+ * microseconds: at 16, a burst of full frames at 1 Gbit/s (Wi-Fi aggregates come in bursts of up to
+ * 64) outran the passes and used up the MAC's free DMA buffers (frames dropped in the receive FIFO,
+ * ~0.5% of a download through the proxy on the board, each loss a TCP recovery). */
+#ifndef RX_BUDGET
+#define RX_BUDGET 64
+#endif
+
+/* Sleep (WFI) until mtime reaches t (thermal throttling). Without the profiler, the CLINT timer
+ * compare is set for it and its interrupt enabled in mie only, mstatus.MIE clear: WFI resumes
+ * without a trap. With the profiler, its periodic timer interrupts wake the CPU. */
+void i9_sleep_until(uint64_t t) {
+#ifndef I9_PROFILE
+    volatile uint32_t *cmp = (volatile uint32_t *)(CLINT_BASE + 0x4000);
+    __asm__ volatile("csrc mstatus, %0" :: "r"(1 << 3));
+    cmp[1] = 0xffffffff; cmp[0] = (uint32_t)t; cmp[1] = (uint32_t)(t >> 32);
+    __asm__ volatile("csrs mie, %0" :: "r"(1 << 7));
+#endif
+    while ((int64_t)(i9_cycles() - t) < 0) __asm__ volatile("wfi");
+#ifndef I9_PROFILE
+    __asm__ volatile("csrc mie, %0" :: "r"(1 << 7));
+    cmp[1] = 0xffffffff; cmp[0] = 0xffffffff;
+#endif
+}
+
 /* Traps: interrupts are only used by the sampling profiler (CLINT timer, PROFILE=1 builds);
  * exceptions are fatal and reported (LiteX's default handler would silently re-execute the
  * faulting instruction forever). */
 void trap_dispatch(uint32_t cause, uint32_t epc, uint32_t tval, uint32_t ra);
 
 #ifdef I9_PROFILE
-#define PROF_PERIOD  20000                       /* Cycles between samples. */
-#define PROF_SHIFT   6                           /* 64-byte code buckets. */
-#define PROF_BUCKETS 4096
+#define PROF_PERIOD  2000                        /* Cycles between samples. */
+#define PROF_SHIFT   4                           /* 16-byte code buckets. */
+#define PROF_BUCKETS 16384                       /* 256 KB of code. */
 static uint32_t prof_hist[PROF_BUCKETS], prof_total;
+static volatile int prof_frozen;           /* Transfer over: no samples until its dump. */
+/* Callers (return address) of the samples taken in the leaf memory functions (memcpy & co). */
+void *pc_cpu_memcpy(void *dst, const void *src, size_t n);
+static uint32_t prof_ra[PROF_BUCKETS / 4], prof_ra_base[PROF_BUCKETS / 4];
+#define RA_SHIFT (PROF_SHIFT + 2)
 #define MTIMECMP_LO (*(volatile uint32_t *)(CLINT_BASE + 0x4000))
 #define MTIMECMP_HI (*(volatile uint32_t *)(CLINT_BASE + 0x4004))
 static void prof_arm(void) {
@@ -190,31 +221,80 @@ static void prof_start(void) {
     __asm__ volatile("csrs mie, %0" :: "r"(1 << 7));        /* MTIE */
     __asm__ volatile("csrs mstatus, %0" :: "r"(1 << 3));    /* MIE  */
 }
+/* Main-loop phases: cycles spent in each (LAN RX, WAN RX, timers, proxy pumps, rest) and loops. */
+enum { PH_LAN, PH_WAN, PH_TMR, PH_PROXY, PH_REST, PH_N };
+static uint64_t ph_cyc[PH_N], ph_base[PH_N];
+static uint32_t ph_loops, ph_loops_base, ph_frames[2], ph_frames_base[2];
 /* Samples since the last mark: a transfer's profile when the dump follows its "perf:" line and
  * the mark was set as it started (i9_prof_mark: first connection / flow opened while none is). */
 static uint32_t prof_base[PROF_BUCKETS], prof_base_total;
+/* Samples taken while the WAN MAC waited > 3 ms for a poll (its frames pile up meanwhile): where,
+ * the return address, and in which main-loop phase. Reset at each dump. */
+extern uint32_t i9_rx_last[];
+static uint32_t plong_hist[PROF_BUCKETS], plong_ra[PROF_BUCKETS / 4], plong_ph[PH_N], plong_total;
+static volatile uint32_t ph_now;
+void i9_prof_freeze(void);
+void i9_prof_freeze(void) { prof_frozen = 1; }   /* At a transfer's "perf:" line (before printing). */
 void i9_prof_mark(void) {
+    prof_frozen = 1;            /* Its own copying not sampled (callers take their start time after it). */
     memcpy(prof_base, prof_hist, sizeof(prof_base));
+    memcpy(prof_ra_base, prof_ra, sizeof(prof_ra_base));
     prof_base_total = prof_total;
+    memcpy(ph_base, ph_cyc, sizeof(ph_base));
+    ph_loops_base = ph_loops;
+    ph_frames_base[0] = ph_frames[0]; ph_frames_base[1] = ph_frames[1];
+    prof_frozen = 0;
 }
+/* Every non-empty bucket, 8 per line ("prof: +<bucket>:<count> ..."), then the phases. Dumped
+ * after a transfer: the e2e perf mode waits before starting the next one. */
 static void prof_dump(void) {
-    /* Top 24 buckets in one pass (insertion into a sorted list; ties: lower address first). It
-     * runs right after a transfer, often while the next one starts: it must stay cheap (24 passes
-     * over the 2 x 16 KB of counters cost a few million cycles, counted in that next transfer). */
-    enum { TOP = 24 };
-    uint32_t top_n[TOP], top_i[TOP];
+    printf("prof: %lu samples\n", (unsigned long)(prof_total - prof_base_total));
     int k = 0;
     for (uint32_t i = 0; i < PROF_BUCKETS; i++) {
         uint32_t d = prof_hist[i] - prof_base[i];
-        if (!d || (k == TOP && d <= top_n[TOP - 1])) continue;
-        int j = k < TOP ? k++ : TOP - 1;
-        for (; j > 0 && top_n[j - 1] < d; j--) { top_n[j] = top_n[j - 1]; top_i[j] = top_i[j - 1]; }
-        top_n[j] = d; top_i[j] = i;
+        if (!d) continue;
+        if (!k) printf("prof:");
+        printf(" +%lx:%lu", (unsigned long)i, (unsigned long)d);
+        if (++k == 8) { printf("\n"); k = 0; }
     }
-    printf("prof: %lu samples\n", (unsigned long)(prof_total - prof_base_total));
-    for (int n = 0; n < k; n++)
-        printf("prof: 0x%08lx %lu\n", (unsigned long)(MAIN_RAM_BASE + (top_i[n] << PROF_SHIFT)),
-               (unsigned long)top_n[n]);
+    if (k) printf("\n");
+    k = 0;
+    for (uint32_t i = 0; i < PROF_BUCKETS / 4; i++) {
+        uint32_t d = prof_ra[i] - prof_ra_base[i];
+        if (!d) continue;
+        if (!k) printf("prof: ra");
+        printf(" +%lx:%lu", (unsigned long)i, (unsigned long)d);
+        if (++k == 8) { printf("\n"); k = 0; }
+    }
+    if (k) printf("\n");
+    printf("prof: base 0x%08lx shift %d ra %d\n", (unsigned long)MAIN_RAM_BASE, PROF_SHIFT, RA_SHIFT);
+    printf("plong: %lu samples, phases lan %lu wan %lu timers %lu proxy %lu rest %lu\n", (unsigned long)plong_total,
+        (unsigned long)plong_ph[PH_LAN], (unsigned long)plong_ph[PH_WAN], (unsigned long)plong_ph[PH_TMR],
+        (unsigned long)plong_ph[PH_PROXY], (unsigned long)plong_ph[PH_REST]);
+    k = 0;
+    for (uint32_t i = 0; i < PROF_BUCKETS; i++) {
+        if (!plong_hist[i]) continue;
+        if (!k) printf("plong:");
+        printf(" +%lx:%lu", (unsigned long)i, (unsigned long)plong_hist[i]);
+        if (++k == 8) { printf("\n"); k = 0; }
+    }
+    if (k) printf("\n");
+    k = 0;
+    for (uint32_t i = 0; i < PROF_BUCKETS / 4; i++) {
+        if (!plong_ra[i]) continue;
+        if (!k) printf("plong: ra");
+        printf(" +%lx:%lu", (unsigned long)i, (unsigned long)plong_ra[i]);
+        if (++k == 8) { printf("\n"); k = 0; }
+    }
+    if (k) printf("\n");
+    memset(plong_hist, 0, sizeof(plong_hist)); memset(plong_ra, 0, sizeof(plong_ra));
+    memset(plong_ph, 0, sizeof(plong_ph)); plong_total = 0;
+    printf("phase: loops %lu frames lan %lu wan %lu kcycles lan %lu wan %lu timers %lu proxy %lu rest %lu\n",
+        (unsigned long)(ph_loops - ph_loops_base), (unsigned long)(ph_frames[0] - ph_frames_base[0]),
+        (unsigned long)(ph_frames[1] - ph_frames_base[1]),
+        (unsigned long)((ph_cyc[PH_LAN] - ph_base[PH_LAN]) / 1000), (unsigned long)((ph_cyc[PH_WAN] - ph_base[PH_WAN]) / 1000),
+        (unsigned long)((ph_cyc[PH_TMR] - ph_base[PH_TMR]) / 1000), (unsigned long)((ph_cyc[PH_PROXY] - ph_base[PH_PROXY]) / 1000),
+        (unsigned long)((ph_cyc[PH_REST] - ph_base[PH_REST]) / 1000));
     i9_prof_mark();
 }
 #endif
@@ -223,8 +303,22 @@ void trap_dispatch(uint32_t cause, uint32_t epc, uint32_t tval, uint32_t ra) {
 #ifdef I9_PROFILE
     if (cause == 0x80000007) {                                  /* Machine timer interrupt. */
         uint32_t b = (epc - MAIN_RAM_BASE) >> PROF_SHIFT;
-        if (b < PROF_BUCKETS) prof_hist[b]++;
-        prof_total++;
+        if (!prof_frozen) {
+            if (b < PROF_BUCKETS) prof_hist[b]++;
+            prof_total++;
+            uint32_t lp = i9_rx_last[1];
+            if (lp && (uint32_t)pc_cycles64() - lp > CONFIG_CLOCK_FREQUENCY / 333) {
+                uint32_t r = (ra - MAIN_RAM_BASE) >> RA_SHIFT;
+                if (b < PROF_BUCKETS) plong_hist[b]++;
+                if (r < PROF_BUCKETS / 4) plong_ra[r]++;
+                plong_ph[ph_now < PH_N ? ph_now : PH_REST]++;
+                plong_total++;
+            }
+            if (epc - (uint32_t)(uintptr_t)pc_cpu_memcpy < (uint32_t)((uintptr_t)&memmove + 0x100 - (uintptr_t)pc_cpu_memcpy)) {
+                uint32_t r = (ra - MAIN_RAM_BASE) >> RA_SHIFT;
+                if (r < PROF_BUCKETS / 4) prof_ra[r]++;
+            }
+        }
         prof_arm();
         return;
     }
@@ -306,9 +400,14 @@ int main(void) {
     cfgp = load_config();
     if (cfg_install(cfgp, &err) < 0) { printf("config: %s\n", err); for (;;) ; }
     for (int i = 0; i < cfg.n_outbounds; i++)
-        printf("outbound %s: %s %s:%u (%s)\n", cfg.outbounds[i].name, cfg.outbounds[i].proto->type,
-            cfg.outbounds[i].server, cfg.outbounds[i].port, pc_hw_aead_present() ? "hw" : "sw");
+        printf("outbound %s: %s %s:%u (%s)%s%s\n", cfg.outbounds[i].name, cfg.outbounds[i].proto->type,
+            cfg.outbounds[i].server, cfg.outbounds[i].port, pc_hw_aead_present() ? "hw" : "sw",
+            cfg.outbounds[i].dialer ? " via " : "",
+            cfg.outbounds[i].dialer ? pc_target_name(&cfg, cfg.outbounds[i].dialer - 1) : "");
     printf("rules: %d (%d skipped), groups: %d\n", cfg.n_rules, cfg.n_skipped, cfg.n_groups);
+#ifndef CSR_XADC_SIM_TEMPERATURE_ADDR
+    x25519_hw_init();                        /* (simulation: ~10 s of engine + software ladder) */
+#endif
 
     printf("boot: lwip_init\n");
     lwip_init();
@@ -363,19 +462,58 @@ int main(void) {
 #endif
 
     uint32_t last_stat = i9_now_ms(), stat_ms = 0;      /* (stat_ms: the last statistics' print time.) */
+#ifndef I9_PROFILE
+    uint32_t step_max[4] = {0, 0, 0, 0};                /* Longest LAN / WAN poll, timers, proxy pass. */
+#endif
     con_queued = 1;
     for (;;) {
+#ifdef I9_PROFILE
+        uint64_t t0 = i9_cycles();
+        ph_now = PH_LAN;
         con_drain();
-        liteeth_poll(&lan_if, 16);
-        liteeth_poll(&wan_if, 16);
+        ph_frames[0] += (uint32_t)liteeth_poll(&lan_if, RX_BUDGET);
+        uint64_t t1 = i9_cycles();
+        ph_now = PH_WAN;
+        ph_frames[1] += (uint32_t)liteeth_poll(&wan_if, RX_BUDGET);
+        uint64_t t2 = i9_cycles();
+        ph_now = PH_TMR;
         sys_check_timeouts();
+        uint64_t t3 = i9_cycles();
+        ph_now = PH_PROXY;
         proxy_poll();
+        thermal_poll();
+        uint64_t t4 = i9_cycles();
+        ph_now = PH_REST;
+        if (!prof_frozen) {
+            ph_cyc[PH_LAN] += t1 - t0; ph_cyc[PH_WAN] += t2 - t1; ph_cyc[PH_TMR] += t3 - t2; ph_cyc[PH_PROXY] += t4 - t3;
+            ph_loops++;
+        }
+#else
+        /* (Longest pass of each step: frames wait in the engines' 8 KB FIFOs meanwhile.) */
+        uint32_t t0 = (uint32_t)i9_cycles();
+        con_drain();
+        liteeth_poll(&lan_if, RX_BUDGET);
+        uint32_t t1 = (uint32_t)i9_cycles();
+        liteeth_poll(&wan_if, RX_BUDGET);
+        uint32_t t2 = (uint32_t)i9_cycles();
+        sys_check_timeouts();
+        uint32_t t3 = (uint32_t)i9_cycles();
+        proxy_poll();
+        thermal_poll();
+        uint32_t t4 = (uint32_t)i9_cycles();
+        if (t1 - t0 > step_max[0]) step_max[0] = t1 - t0;
+        if (t2 - t1 > step_max[1]) step_max[1] = t2 - t1;
+        if (t3 - t2 > step_max[2]) step_max[2] = t3 - t2;
+        if (t4 - t3 > step_max[3]) step_max[3] = t4 - t3;
+#endif
+        thermal_idle();
 #ifdef CSR_ETHPHY_MDIO_W_ADDR
         phy_poll();
 #endif
         if (i9_now_ms() - last_stat > 2000 || i9_stats_request) {
             uint32_t rx0, tx0, d0, rx1, tx1, d1;
             int requested = i9_stats_request;
+            (void)requested;                            /* (PROFILE builds.) */
             last_stat = i9_now_ms();
             i9_stats_request = 0;
             liteeth_stats(&lan_if, &rx0, &tx0, &d0);
@@ -389,6 +527,15 @@ int main(void) {
 #ifdef CSR_ETHPHY_MDIO_W_ADDR
             if (n_phy) phy_print();
 #endif
+#ifndef I9_PROFILE
+            printf("main loop, longest step: lan %lu us, wan %lu us, timers %lu us, proxy %lu us\n",
+                (unsigned long)(step_max[0] / (CONFIG_CLOCK_FREQUENCY / 1000000)),
+                (unsigned long)(step_max[1] / (CONFIG_CLOCK_FREQUENCY / 1000000)),
+                (unsigned long)(step_max[2] / (CONFIG_CLOCK_FREQUENCY / 1000000)),
+                (unsigned long)(step_max[3] / (CONFIG_CLOCK_FREQUENCY / 1000000)));
+            step_max[0] = step_max[1] = step_max[2] = step_max[3] = 0;
+#endif
+            thermal_stats();
             proxy_stats();
             dhcpd_stats();
             control_stats();
@@ -408,6 +555,9 @@ int main(void) {
 #endif
             stat_ms = i9_now_ms() - last_stat;
         }
+#ifdef I9_PROFILE
+        if (!prof_frozen) ph_cyc[PH_REST] += i9_cycles() - t4;
+#endif
     }
     return 0;
 }

@@ -31,6 +31,10 @@ M26 = (1 << 26) - 1
 def _rotl(v, n):
     return Cat(v[32-n:32], v[0:32-n])
 
+# Vivado: implement the (registered) adder driving the signal in DSP48 slices instead of LUT carry
+# chains (DSPs are mostly unused, LUTs are not).
+DSP = {("use_dsp", "yes")}
+
 # ChaCha20 block function ---------------------------------------------------------------------------
 
 class ChaCha20Block(LiteXModule):
@@ -42,7 +46,7 @@ class ChaCha20Block(LiteXModule):
         self.start   = Signal()
         self.busy    = Signal()
         self.done    = Signal()
-        self.ks      = [Signal(32) for _ in range(16)]
+        self.ks      = [Signal(32, attr=DSP) for _ in range(16)]   # Final additions in DSPs.
 
         # # #
 
@@ -108,7 +112,7 @@ class Poly1305(LiteXModule):
         self.blk_valid = Signal()     # Absorb blk (when ready).
         self.finish    = Signal()     # Compute tag (when ready).
         self.ready     = Signal()
-        self.tag       = Signal(128)
+        self.tag       = Signal(128, attr=DSP)
 
         # # #
 
@@ -116,7 +120,7 @@ class Poly1305(LiteXModule):
         s5 = [Signal(29) for _ in range(5)]   # 5*r (index 0 unused).
         sk = Signal(128)
         h  = [Signal(27) for _ in range(5)]
-        t  = [Signal(27) for _ in range(5)]
+        t  = [Signal(28, attr=DSP) for _ in range(5)]   # h (< 2^26 + 2^14) + a 26-bit limb.
         d  = [Signal(60) for _ in range(5)]
         k  = Signal(3)
 
@@ -141,8 +145,8 @@ class Poly1305(LiteXModule):
         self.sync += [prods[i].eq(t[i] * coef_r[i]) for i in range(5)]
         # Sum of the 5 products in two pipeline stages (partial sums registered: timing at 100 MHz
         # with the products coming out of the DSPs).
-        sum_a  = Signal(59)
-        sum_b  = Signal(59)
+        sum_a  = Signal(59, attr=DSP)
+        sum_b  = Signal(59, attr=DSP)
         sum_e  = Signal(58)
         sum_k  = Signal(3)
         sum_vld = Signal()
@@ -156,9 +160,8 @@ class Poly1305(LiteXModule):
 
         # Final reduction.
         hfull = Signal(132)
-        g     = Signal(132)
+        g     = Signal(132, attr=DSP)
 
-        c = Signal(34)
         fsm = FSM(reset_state="IDLE")
         self.fsm = fsm
         self.comb += self.ready.eq(fsm.ongoing("IDLE"))
@@ -202,15 +205,16 @@ class Poly1305(LiteXModule):
         )
         fsm.act("MUL_DRAIN0", capture(), NextState("MUL_DRAIN1"))
         fsm.act("MUL_DRAIN1", capture(), NextState("MUL_DRAIN2"))
-        fsm.act("MUL_DRAIN2", capture(), NextState("CARRY0"))
-        # Carry propagation (one limb per cycle).
-        fsm.act("CARRY0", NextValue(h[0], d[0][0:26]), NextValue(d[1], d[1] + d[0][26:60]), NextState("CARRY1"))
-        fsm.act("CARRY1", NextValue(h[1], d[1][0:26]), NextValue(d[2], d[2] + d[1][26:60]), NextState("CARRY2"))
-        fsm.act("CARRY2", NextValue(h[2], d[2][0:26]), NextValue(d[3], d[3] + d[2][26:60]), NextState("CARRY3"))
-        fsm.act("CARRY3", NextValue(h[3], d[3][0:26]), NextValue(d[4], d[4] + d[3][26:60]), NextState("CARRY4"))
-        fsm.act("CARRY4", NextValue(h[4], d[4][0:26]), NextValue(c, d[4][26:60]), NextState("CARRY5"))
-        fsm.act("CARRY5", NextValue(d[0], h[0] + c * 5), NextState("CARRY6"))
-        fsm.act("CARRY6", NextValue(h[0], d[0][0:26]), NextValue(h[1], h[1] + d[0][26:60]), NextState("IDLE"))
+        fsm.act("MUL_DRAIN2", capture(), NextState("CARRY_A"))
+        # Carries: two passes over all limbs at once (limb j keeps its low 26 bits and takes the
+        # carry of limb j - 1; limb 0 takes 5 x that of limb 4, 2^130 = 5 mod p) instead of a
+        # chain of 7 cycles. d_j < 2^60 -> pass A: < 2^37 -> pass B: h_j < 2^26 + 2^14 (< 2^27,
+        # as the final reduction expects).
+        def carry_pass(dst, src):
+            return [NextValue(dst[0], src[0][0:26] + src[4][26:60] * 5)] + \
+                   [NextValue(dst[j], src[j][0:26] + src[j - 1][26:60]) for j in range(1, 5)]
+        fsm.act("CARRY_A", *carry_pass(d, d), NextState("CARRY_B"))
+        fsm.act("CARRY_B", *carry_pass(h, d), NextState("IDLE"))
 
         # Finish: full carry, h mod p, + s.
         fsm.act("FIN_CARRY0", NextValue(h[1], h[1][0:26]), NextValue(h[2], h[2] + h[1][26:27]), NextState("FIN_CARRY1"))

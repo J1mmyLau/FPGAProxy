@@ -20,6 +20,8 @@
 #     frame is streamed to the MAC at line rate. Optional checksum insertion: the 16-bit field at
 #     CSUM_OFF (frame offset, even) gets ~sum(frame[CSUM_START:]); software seeds the field with the
 #     pseudo-header sum. TX_DONE counts frames whose data has been read: their memory can be reused.
+#     TSO: the frames of one large TCP segment all start with a descriptor pointing at the segment's
+#     own header (the template, IPv4 without options); see EthTxDMA for the fields rewritten.
 #
 # Bus: AXI4 bursts of up to 16 words (one 64-byte L2 line, never crossing a 64-byte boundary)
 # straight onto the CPU's coherent DMA port (32-bit AXI): about one word per cycle, so RX keeps up
@@ -57,8 +59,11 @@ class EthRxDMA(LiteXModule):
     def __init__(self, axi, nbufs=128, fifo_words=2048, split=False):
         self.sink    = sink = stream.Endpoint(eth_phy_description(32))
         self.base    = Signal(32)                 # RX buffer area (byte address, BUF_SIZE aligned).
-        self.free    = free = stream.SyncFIFO([("idx", log2_int(nbufs))], nbufs)
-        self.done    = done = stream.SyncFIFO([("len", 12), ("err", 1), ("csum", 16)], nbufs)
+        # Index FIFOs: LUT RAM up to 128 entries; deeper ones with a registered output (block RAM:
+        # in LUT RAM, the WAN's 512 entries pushed the CPU's critical path past 100 MHz).
+        big = nbufs > 128
+        self.free    = free = stream.SyncFIFO([("idx", log2_int(nbufs))], nbufs, buffered=big)
+        self.done    = done = stream.SyncFIFO([("len", 12), ("err", 1), ("csum", 16)], nbufs, buffered=big)
         self.drops   = Signal(32)                 # Frames dropped (errors included).
         self.errors  = Signal(32)                 # Frames with an error (CRC...).
         self.frames  = Signal(32)
@@ -67,9 +72,11 @@ class EthRxDMA(LiteXModule):
 
         buf_words = BUF_SIZE // 4
 
-        # Whole-frame FIFO (8 KB, 36-bit words with the 2-bit byte count: 2 BRAM36), dropping frames
-        # with a CRC error or that do not fit.
-        fifo = PacketDropFIFO([("data", 32), ("nb", 2)], payload_depth=fifo_words, param_depth=64)
+        # Whole-frame FIFO (36-bit words with the 2-bit byte count: 2 BRAM36 per 8 KB), dropping
+        # frames with a CRC error or that do not fit. Frames: one per 16 words (minimum-size frames,
+        # ACKs) up to 256.
+        fifo = PacketDropFIFO([("data", 32), ("nb", 2)], payload_depth=fifo_words,
+            param_depth=min(256, fifo_words // 16))
         self.fifo = fifo
         self.comb += [
             sink.connect(fifo.sink, omit={"error", "be"}),
@@ -123,6 +130,12 @@ class EthRxDMA(LiteXModule):
         ]
         s1, s2, fold = fold16(acc)
         self.comb += fold
+        # The word's sum is registered before it is accumulated (the input can come straight from
+        # the NAT fast path's header mux: timing); acc is complete 2 cycles after the last word,
+        # before DRAIN reads it (TAIL/PAD come first).
+        part   = Signal(17)
+        accept = Signal()
+        self.sync += part.eq(Mux(accept, lo + hi, 0))
 
         def push(data):
             return [
@@ -156,12 +169,13 @@ class EthRxDMA(LiteXModule):
         )
         # One input word -> one output word Cat(prev upper half, input lower half): 2-byte pad.
         fsm.act("RUN",
+            NextValue(acc, acc + part),
             If(src.valid & stage.sink.ready,
+                accept.eq(1),
                 src.ready.eq(1),
                 *push(Cat(prev, src.data[0:16])),
                 NextValue(prev, src.data[16:32]),
                 NextValue(icount, icount + 1),
-                NextValue(acc, acc + lo + hi),
                 If(src.last,
                     NextValue(length, (icount << 2) + nb),
                     If(nb > 2, NextState("TAIL")).Else(NextState("PAD")),
@@ -169,6 +183,7 @@ class EthRxDMA(LiteXModule):
             )
         )
         fsm.act("TAIL",
+            NextValue(acc, acc + part),
             If(stage.sink.ready,
                 *push(Cat(prev, C(0, 16))),
                 NextState("PAD"),
@@ -177,6 +192,7 @@ class EthRxDMA(LiteXModule):
         # Fill up to the end of the 64-byte line: every burst is a whole L2 line (no partial line
         # write, no line fill before the write).
         fsm.act("PAD",
+            NextValue(acc, acc + part),
             If(pushed[0:4] == 0,
                 NextValue(in_done, 1),
                 NextState("DRAIN"),
@@ -205,12 +221,22 @@ def byte_mask(n):
     return Mux(n >= 4, 0xffffffff, Mux(n == 3, 0x00ffffff, Mux(n == 2, 0x0000ffff, Mux(n == 1, 0x000000ff, 0))))
 
 class EthTxDMA(LiteXModule):
-    """Descriptors must have len >= 1."""
+    """Descriptors must have len >= 1.
+
+    TSO (TCP segmentation offload): the first descriptor of each frame of a large TCP segment has
+    tso set and points at the segment's header (Ethernet + IPv4 without options + TCP: the template,
+    the same for every frame, tso_n payload bytes follow in more descriptors), with the TCP checksum
+    insertion (start 34, field 50). The engine rewrites, at their fixed frame offsets: the IP total
+    length (header descriptor length - 14 + tso_n), IP ID and TCP sequence number (the segment's first
+    frame, tso_first, keeps the template's, then + 1 and + tso_n per frame), the TCP flags (FIN and
+    PSH cleared but in tso_last), the IP header checksum (computed), and adds the TCP length to the
+    checksum: the template's checksum field holds the pseudo-header sum without it."""
     def __init__(self, axi, desc_depth=32):
         self.source = source = stream.Endpoint(eth_phy_description(32))
         self.desc   = desc = stream.SyncFIFO([
             ("addr", 32), ("len", 11), ("eof", 1),
-            ("csum_start", 8), ("csum_off", 8), ("csum_en", 1)], desc_depth)
+            ("csum_start", 8), ("csum_off", 8), ("csum_en", 1),
+            ("tso", 1), ("tso_first", 1), ("tso_last", 1), ("tso_n", 11)], desc_depth)
         self.frames = Signal(32)                   # Frames read (their memory can be reused).
 
         # # #
@@ -237,7 +263,8 @@ class EthTxDMA(LiteXModule):
         reader = AXIBurstReader(axi, fifo_depth=2*BURST)
         self.reader = reader
         meta = stream.SyncFIFO([("off", 2), ("len", 11), ("eof", 1),
-            ("csum_start", 8), ("csum_off", 8), ("csum_en", 1)], 4)
+            ("csum_start", 8), ("csum_off", 8), ("csum_en", 1),
+            ("tso", 1), ("tso_first", 1), ("tso_last", 1), ("tso_n", 11)], 4)
         self.meta = meta
         rd_addr = Signal(30)
         rd_left = Signal(10)
@@ -258,6 +285,10 @@ class EthTxDMA(LiteXModule):
             meta.sink.csum_start.eq(desc.source.csum_start),
             meta.sink.csum_off.eq(desc.source.csum_off),
             meta.sink.csum_en.eq(desc.source.csum_en),
+            meta.sink.tso.eq(desc.source.tso),
+            meta.sink.tso_first.eq(desc.source.tso_first),
+            meta.sink.tso_last.eq(desc.source.tso_last),
+            meta.sink.tso_n.eq(desc.source.tso_n),
         ]
         self.sync += [
             If(rd_busy,
@@ -312,14 +343,67 @@ class EthTxDMA(LiteXModule):
             Case(cnt_sh[0:2], {i: ins.eq(din_m << (8*i)) for i in range(4)}),
         ]
 
+        # TSO: the word written (frame bytes 4*widx..+3, little-endian lanes) with the frame's fields.
+        tso       = Signal()
+        tso_first = Signal()
+        tso_last  = Signal()
+        tso_n     = Signal(11)
+        tso_tot   = Signal(16)                     # IP total length.
+        tso_id    = Signal(16)                     # IP ID of the frame (not the first).
+        tso_seq   = Signal(32)                     # TCP sequence number of the frame (not the first).
+        tso_adv   = Signal()
+        ip_acc    = Signal(20)                     # IP header sum without its checksum field.
+        wword     = Signal()
+        w  = acc[:32]
+        wd = Signal(32)
+        self.comb += [
+            wd.eq(w),
+            If(tso,
+                If(widx == 4,                       # Bytes 16-19: total length, ID.
+                    wd.eq(Cat(tso_tot[8:16], tso_tot[0:8],
+                              Mux(tso_first, w[16:24], tso_id[8:16]), Mux(tso_first, w[24:32], tso_id[0:8])))
+                ).Elif(widx == 9,                   # Bytes 38-39: sequence number (high half).
+                    wd.eq(Cat(w[0:16], Mux(tso_first, w[16:24], tso_seq[24:32]),
+                                       Mux(tso_first, w[24:32], tso_seq[16:24])))
+                ).Elif(widx == 10,                  # Bytes 40-41: sequence number (low half).
+                    wd.eq(Cat(Mux(tso_first, w[0:8], tso_seq[8:16]), Mux(tso_first, w[8:16], tso_seq[0:8]),
+                              w[16:32]))
+                ).Elif(widx == 11,                  # Byte 47: flags.
+                    wd.eq(Cat(w[0:24], Mux(tso_last, w[24:32], w[24:32] & 0xf6)))
+                )
+            )
+        ]
+        self.sync += [
+            If(wword & tso & tso_first,             # The segment's first frame: the template's values.
+                If(widx == 4,  tso_id.eq(Cat(w[24:32], w[16:24]))),
+                If(widx == 9,  tso_seq[16:32].eq(Cat(w[24:32], w[16:24]))),
+                If(widx == 10, tso_seq[0:16].eq(Cat(w[8:16], w[0:8]))),
+            ),
+            If(tso_adv,
+                tso_id.eq(tso_id + 1),
+                tso_seq.eq(tso_seq + tso_n),
+            ),
+        ]
+        # IP header (bytes 14-33) halfwords but the checksum field (bytes 24-25).
+        ip_lo = Signal(16)
+        ip_hi = Signal(16)
+        self.comb += [
+            ip_lo.eq(Mux((widx == 4) | (widx == 5) | (widx == 7) | (widx == 8), wd[0:16], 0)),
+            ip_hi.eq(Mux((widx >= 3) & (widx <= 7), wd[16:32], 0)),
+        ]
+        i1, i2, ifold = fold16(ip_acc)
+        self.comb += ifold
+        tcp_len = Signal(16)
+        self.comb += tcp_len.eq(tso_tot - 20)
+
         # Checksum of the word being written (frame bytes 4*widx..+3) from cs_start on.
         w_lo = Signal(16)
         w_hi = Signal(16)
         boff = Signal(12)
         self.comb += [
             boff.eq(widx << 2),
-            w_lo.eq(Mux(boff >= cs_start, acc[0:16], 0)),
-            w_hi.eq(Mux(boff + 2 >= cs_start, acc[16:32], 0)),
+            w_lo.eq(Mux(boff >= cs_start, wd[0:16], 0)),
+            w_hi.eq(Mux(boff + 2 >= cs_start, wd[16:32], 0)),
         ]
         s1, s2, fold = fold16(cs_acc)
         self.comb += fold
@@ -331,17 +415,28 @@ class EthTxDMA(LiteXModule):
         def write_word():
             return [
                 wport.adr.eq(Cat(widx[:sb], wslot)),
-                wport.dat_w.eq(acc[:32]),
+                wport.dat_w.eq(wd),
                 wport.we.eq(0xf),
+                wword.eq(1),
                 NextValue(widx, widx + 1),
                 NextValue(cs_acc, cs_acc + w_lo + w_hi),
+                NextValue(ip_acc, ip_acc + ip_lo + ip_hi),
+            ]
+
+        def frame_done():
+            return [
+                slot_set.eq(1),
+                NextValue(slot_len[wslot], flen),
+                NextValue(wslot, ~wslot),
+                NextValue(self.frames, self.frames + 1),
+                NextState("WAIT_SLOT"),
             ]
 
         fsm = FSM(reset_state="WAIT_SLOT")
         self.fsm = fsm
         fsm.act("WAIT_SLOT",
             If(~(slot_full >> wslot)[0],
-                NextValue(widx, 0), NextValue(flen, 0), NextValue(cs_acc, 0),
+                NextValue(widx, 0), NextValue(flen, 0), NextValue(cs_acc, 0), NextValue(ip_acc, 0),
                 NextValue(acc, 0), NextValue(cnt, 0),
                 NextState("FILL"),
             )
@@ -354,6 +449,11 @@ class EthTxDMA(LiteXModule):
                     NextValue(cs_start, m.csum_start),
                     NextValue(cs_off,   m.csum_off),
                     NextValue(cs_en,    m.csum_en),
+                    NextValue(tso,       m.tso),
+                    NextValue(tso_first, m.tso_first),
+                    NextValue(tso_last,  m.tso_last),
+                    NextValue(tso_n,     m.tso_n),
+                    NextValue(tso_tot,   m.len + m.tso_n - 14),
                 ),
                 NextValue(acc, acc_sh | ins),
                 NextValue(cnt, cnt_sh + nbyt),
@@ -376,9 +476,15 @@ class EthTxDMA(LiteXModule):
                 *write_word(),
                 NextValue(acc, acc[32:]),
                 NextValue(cnt, Mux(cnt >= 4, cnt - 4, 0)),
+            ).Elif(tso,
+                NextState("TSO_SUM"),
             ).Else(
                 NextState("PATCH"),
             )
+        )
+        fsm.act("TSO_SUM",                          # TCP length (memory order) into the checksum.
+            NextValue(cs_acc, cs_acc + Cat(tcp_len[8:16], tcp_len[0:8])),
+            NextState("PATCH"),
         )
         fsm.act("PATCH",
             If(cs_en,
@@ -386,11 +492,18 @@ class EthTxDMA(LiteXModule):
                 wport.dat_w.eq(Cat(csum, csum)),
                 wport.we.eq(Mux(cs_off[1], 0b1100, 0b0011)),
             ),
-            slot_set.eq(1),
-            NextValue(slot_len[wslot], flen),
-            NextValue(wslot, ~wslot),
-            NextValue(self.frames, self.frames + 1),
-            NextState("WAIT_SLOT"),
+            If(tso,
+                NextState("PATCH_IP"),
+            ).Else(
+                *frame_done()
+            )
+        )
+        fsm.act("PATCH_IP",                         # IP header checksum (bytes 24-25: word 6, lanes 0-1).
+            wport.adr.eq(Cat(Constant(6, sb), wslot)),
+            wport.dat_w.eq(Cat(~i2, ~i2)),
+            wport.we.eq(0b0011),
+            tso_adv.eq(1),
+            *frame_done()
         )
 
         # Sender: frame buffer -> MAC, one word per cycle.
@@ -442,7 +555,7 @@ class EthDMA(LiteXModule):
     the eth_tx/eth_rx clock domains to the PHY's. fastpath: received frames go through
     rx.frames_out / rx.frames_in, and fast_tx frames are transmitted between the TX DMA's frames
     (NAT fast path, natfast.py)."""
-    def __init__(self, phy, nbufs=128, fastpath=False):
+    def __init__(self, phy, nbufs=128, fastpath=False, rx_fifo_words=2048):
         from liteeth.mac.core import LiteEthMACCore
         self.rx_bus = AXIInterface(data_width=32, address_width=32, id_width=1, mode="w")
         self.tx_bus = AXIInterface(data_width=32, address_width=32, id_width=1, mode="r")
@@ -450,7 +563,7 @@ class EthDMA(LiteXModule):
 
         self.core = core = LiteEthMACCore(phy, dw=32, with_preamble_crc=True, with_padding=True,
             with_store_and_forward=False)
-        self.rx = rx = EthRxDMA(self.rx_bus, nbufs=nbufs, split=fastpath)
+        self.rx = rx = EthRxDMA(self.rx_bus, nbufs=nbufs, fifo_words=rx_fifo_words, split=fastpath)
         self.tx = tx = EthTxDMA(self.tx_bus)
         self.comb += core.source.connect(rx.sink)
         if fastpath:
@@ -477,7 +590,11 @@ class EthDMA(LiteXModule):
             CSRField("start", size=8, offset=0,  description="Checksum from this frame offset (even)."),
             CSRField("off",   size=8, offset=8,  description="Checksum field frame offset (even)."),
             CSRField("en",    size=1, offset=16, description="Insert the checksum."),
-        ], description="Checksum control of the next frame's descriptors.")
+            CSRField("tso",   size=1, offset=17, description="TSO frame (header: the segment's template)."),
+            CSRField("first", size=1, offset=18, description="TSO: the segment's first frame."),
+            CSRField("last",  size=1, offset=19, description="TSO: the segment's last frame (FIN, PSH kept)."),
+            CSRField("n",     size=11, offset=20, description="TSO: TCP payload bytes of the frame."),
+        ], description="Checksum / TSO control of the next frame's descriptors.")
         self._tx_len   = CSRStorage(fields=[
             CSRField("len",  size=11, offset=0),
             CSRField("last", size=1,  offset=15, description="Last descriptor of the frame."),
@@ -504,6 +621,10 @@ class EthDMA(LiteXModule):
             tx.desc.sink.csum_start.eq(self._tx_csum.fields.start),
             tx.desc.sink.csum_off.eq(self._tx_csum.fields.off),
             tx.desc.sink.csum_en.eq(self._tx_csum.fields.en),
+            tx.desc.sink.tso.eq(self._tx_csum.fields.tso),
+            tx.desc.sink.tso_first.eq(self._tx_csum.fields.first),
+            tx.desc.sink.tso_last.eq(self._tx_csum.fields.last),
+            tx.desc.sink.tso_n.eq(self._tx_csum.fields.n),
             self._tx_space.status.eq(32 - tx.desc.level),
             self._tx_done.status.eq(tx.frames),
         ]

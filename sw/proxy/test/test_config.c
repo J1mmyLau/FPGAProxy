@@ -105,6 +105,72 @@ int main(int argc, char **argv) {
         pc_config_free(cfg);
     }
 
+    /* url-test / fallback groups: options, and selection from the measured delays. */
+    {
+        const char *t =
+            "proxies:\n"
+            "  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x}\n"
+            "  - {name: b, type: ss, server: 1.1.1.2, port: 1, cipher: aes-128-gcm, password: x}\n"
+            "  - {name: c, type: ss, server: 1.1.1.3, port: 1, cipher: aes-128-gcm, password: x}\n"
+            "proxy-groups:\n"
+            "  - {name: FAST, type: url-test, proxies: [a, b, c], url: 'http://cp.example.net:8080/gen_204', interval: 120, tolerance: 50}\n"
+            "  - name: SAFE\n    type: fallback\n    timeout: 2000\n    proxies: [b, c, DIRECT]\n"
+            "  - {name: TOP, type: select, proxies: [FAST, SAFE, a]}\n"
+            "  - {name: OUTER, type: fallback, proxies: [FAST, c]}\n"
+            "rules:\n  - MATCH,TOP\n";
+        cfg = pc_config_load(t, &err, &line);
+        CHECK(cfg && cfg->n_groups == 4, "url-test / fallback groups parse (%s)", err ? err : "ok");
+        if (cfg) {
+            pc_group_t *f = &cfg->groups[0], *sf = &cfg->groups[1], *top = &cfg->groups[2];
+            CHECK(f->kind == PC_GROUP_URLTEST && f->interval == 120 && f->tolerance == 50 && f->timeout == 5000 &&
+                  !strcmp(f->url, "http://cp.example.net:8080/gen_204"), "url-test options (url with ':' kept)");
+            CHECK(sf->kind == PC_GROUP_FALLBACK && sf->timeout == 2000 && sf->interval == 300 &&
+                  !strcmp(sf->url, PC_CHECK_URL) && top->kind == PC_GROUP_SELECT, "fallback defaults, select");
+            uint16_t d[PC_MAX_OUTBOUNDS] = {0};
+            pc_match_t m = {NULL, 0x08080808, 1, 443, 0};
+            CHECK(pc_group_autoselect(cfg, d, NULL) == 0 && pc_route(cfg, &m, NULL) == 0, "nothing measured: unchanged");
+            d[0] = 300; d[1] = 120; d[2] = 200;
+            int ch = pc_group_autoselect(cfg, d, NULL);
+            CHECK(f->selected == 1 && pc_route(cfg, &m, NULL) == 1 && ch == 1, "url-test -> lowest delay b (%d changes)", ch);
+            d[1] = 180; d[2] = 140;
+            CHECK(pc_group_autoselect(cfg, d, NULL) == 0 && f->selected == 1, "within tolerance: stays on b");
+            d[2] = 100;
+            CHECK(pc_group_autoselect(cfg, d, NULL) == 1 && f->selected == 2, "c 80 ms faster: switches");
+            d[2] = PC_DELAY_DEAD;
+            CHECK(pc_group_autoselect(cfg, d, NULL) >= 1 && f->selected == 1 && pc_target_delay(cfg, d, PC_MAX_OUTBOUNDS) == 180,
+                  "current dead: next best, group delay = its selection's");
+            d[0] = d[1] = d[2] = PC_DELAY_DEAD;
+            CHECK(pc_group_autoselect(cfg, d, NULL) == 1 && f->selected == 1 && sf->selected == 2 &&
+                  cfg->groups[3].selected == 0, "all dead: url-test unchanged, fallback -> DIRECT, OUTER (all dead) unchanged");
+            d[2] = 70;
+            CHECK(pc_group_autoselect(cfg, d, NULL) == 2 && cfg->groups[3].selected == 0 && f->selected == 2 && sf->selected == 1,
+                  "c back: FAST -> c, SAFE -> c, OUTER stays on FAST (alive again)");
+            d[2] = PC_DELAY_DEAD;
+            pc_group_autoselect(cfg, d, NULL);
+            CHECK(f->selected == 2 && sf->selected == 2 && cfg->groups[3].selected == 0, "dead again: FAST kept (nothing alive)");
+            d[1] = 90;
+            pc_group_autoselect(cfg, d, NULL);
+            CHECK(sf->selected == 0 && cfg->groups[3].selected == 0, "fallback back to the first alive member");
+            pc_group_select(cfg, "TOP", "SAFE");
+            CHECK(pc_route(cfg, &m, NULL) == 1, "select over fallback -> b");
+            pc_config_free(cfg);
+        }
+    }
+
+    /* Thermal limit (0: the firmware's default). */
+    {
+        const char *t = "thermal-limit: 75\nrules:\n  - MATCH,DIRECT\n";
+        cfg = pc_config_load(t, &err, &line);
+        CHECK(cfg && cfg->thermal_limit == 75, "thermal-limit: 75 (%s)", err ? err : "ok");
+        if (cfg) pc_config_free(cfg);
+        cfg = pc_config_load("rules:\n  - MATCH,DIRECT\n", &err, &line);
+        CHECK(cfg && cfg->thermal_limit == 0, "thermal-limit not set -> 0 (firmware default)");
+        if (cfg) pc_config_free(cfg);
+        cfg = pc_config_load("thermal-limit: 120\nrules:\n  - MATCH,DIRECT\n", &err, &line);
+        CHECK(!cfg && err && strstr(err, "thermal-limit"), "thermal-limit: 120 refused (%s)", err ? err : "accepted");
+        if (cfg) pc_config_free(cfg);
+    }
+
     /* Many rules: indexed matching keeps the first match, and is fast. */
     {
         size_t cap = 4u << 20; char *big = malloc(cap); size_t n = 0;
@@ -189,6 +255,46 @@ int main(int argc, char **argv) {
     CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown type rejected (%s)", err);
     bad = "rules:\n  - MATCH,nowhere\n";
     CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown rule target rejected (%s)", err);
+    {   /* dialer-proxy: chained outbounds (one level), the target resolved through its group. */
+        const char *ch =
+            "proxies:\n"
+            "  - {name: jp1, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a}\n"
+            "  - {name: jp2, type: ss, server: 1.1.1.2, port: 2, cipher: aes-128-gcm, password: a}\n"
+            "  - {name: home, type: ss, server: home.example.org, port: 3, cipher: aes-128-gcm, password: b, dialer-proxy: relay}\n"
+            "  - {name: home2, type: ss, server: 2.2.2.2, port: 4, cipher: aes-128-gcm, password: b, underlying-proxy: jp2}\n"
+            "proxy-groups:\n"
+            "  - {name: relay, type: fallback, proxies: [jp1, jp2]}\n"
+            "  - {name: AI, type: select, proxies: [home, REJECT]}\n"
+            "rules:\n"
+            "  - DOMAIN-SUFFIX,claude.ai,AI\n"
+            "  - MATCH,DIRECT\n";
+        pc_config_t *c = pc_config_load(ch, &err, &line);
+        CHECK(c && c->outbounds[2].dialer == PC_MAX_OUTBOUNDS + 0 + 1 && c->outbounds[3].dialer == 1 + 1 &&
+              !c->outbounds[0].dialer && !c->outbounds[1].dialer, "dialer-proxy / underlying-proxy parse (%s)", err ? err : "ok");
+        if (c) {
+            CHECK(route(c, "claude.ai", 0) == 2, "rule -> AI -> home (the chained outbound)");
+            CHECK(pc_target_outbound(c, c->outbounds[2].dialer - 1) == 0, "its dialer target: relay -> jp1");
+            CHECK(pc_group_select(c, "relay", "jp2") == 0 && pc_target_outbound(c, c->outbounds[2].dialer - 1) == 1,
+                  "relay -> jp2 after a selection");
+            pc_config_free(c);
+        }
+        static const char *bad[] = {
+            /* Unknown target, DIRECT, a chained proxy as dialer, a group containing one, itself. */
+            "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: nope}\n",
+            "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: DIRECT}\n",
+            "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a}\n"
+            "  - {name: b, type: ss, server: 1.1.1.2, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: a}\n"
+            "  - {name: c, type: ss, server: 1.1.1.3, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: b}\n",
+            "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: g}\n"
+            "proxy-groups:\n  - {name: g, type: select, proxies: [a]}\n",
+            "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: a, dialer-proxy: a}\n",
+        };
+        for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            pc_config_t *b = pc_config_load(bad[i], &err, &line);
+            CHECK(!b, "dialer-proxy refused %u (%s)", i, err ? err : "accepted");
+            if (b) pc_config_free(b);
+        }
+    }
     printf("RESULT: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails != 0;
 }

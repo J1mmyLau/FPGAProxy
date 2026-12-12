@@ -271,19 +271,22 @@ void pc_md5(const uint8_t *m, size_t len, uint8_t out[16]) {
 
 /* SHA-1 / HMAC / HKDF -------------------------------------------------------------------------- */
 
+/* One round; w: this round's schedule word. */
+#define SHA1_R(f, k) do { uint32_t t_ = ROTL32(a, 5) + (f) + e + (k) + w; \
+                          e = d; d = c; c = ROTL32(b, 30); b = a; a = t_; } while (0)
+/* Schedule word i >= 16, in a 16-word ring. */
+#define SHA1_W(i) (w = W[(i) & 15] = ROTL32(W[((i) - 3) & 15] ^ W[((i) - 8) & 15] ^ \
+                                            W[((i) - 14) & 15] ^ W[(i) & 15], 1))
+
+/* Four loops of 20 rounds without branches on the round number. */
 static void sha1_block(uint32_t h[5], const uint8_t *p) {
-    uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-    for (int i = 0; i < 16; i++) w[i] = ld32be(p + 4 * i);
-    for (int i = 16; i < 80; i++) w[i] = ROTL32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
-    for (int i = 0; i < 80; i++) {
-        uint32_t f, k, t;
-        if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5a827999; }
-        else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ed9eba1; }
-        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
-        else             { f = b ^ c ^ d;                   k = 0xca62c1d6; }
-        t = ROTL32(a, 5) + f + e + k + w[i];
-        e = d; d = c; c = ROTL32(b, 30); b = a; a = t;
-    }
+    uint32_t W[16], w, a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    int i;
+    for (i = 0; i < 16; i++) { w = W[i] = ld32be(p + 4 * i); SHA1_R(d ^ (b & (c ^ d)), 0x5a827999); }
+    for (; i < 20; i++) { SHA1_W(i); SHA1_R(d ^ (b & (c ^ d)), 0x5a827999); }
+    for (; i < 40; i++) { SHA1_W(i); SHA1_R(b ^ c ^ d, 0x6ed9eba1); }
+    for (; i < 60; i++) { SHA1_W(i); SHA1_R((b & c) | (d & (b | c)), 0x8f1bbcdc); }
+    for (; i < 80; i++) { SHA1_W(i); SHA1_R(b ^ c ^ d, 0xca62c1d6); }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
 }
 
@@ -305,11 +308,12 @@ void pc_sha1_update(pc_sha1_t *c, const uint8_t *m, size_t len) {
 
 void pc_sha1_final(pc_sha1_t *c, uint8_t out[20]) {
     uint64_t bits = c->len << 3;
-    uint8_t pad = 0x80, z = 0, lb[8];
-    pc_sha1_update(c, &pad, 1);
-    while (c->n != 56) pc_sha1_update(c, &z, 1);
-    st32be(lb, (uint32_t)(bits >> 32)); st32be(lb + 4, (uint32_t)bits);
-    pc_sha1_update(c, lb, 8);
+    c->buf[c->n++] = 0x80;                          /* Padding in place (not byte by byte). */
+    if (c->n > 56) { memset(c->buf + c->n, 0, 64 - c->n); sha1_block(c->h, c->buf); c->n = 0; }
+    memset(c->buf + c->n, 0, 56 - c->n);
+    st32be(c->buf + 56, (uint32_t)(bits >> 32)); st32be(c->buf + 60, (uint32_t)bits);
+    sha1_block(c->h, c->buf);
+    c->n = 0;
     for (int i = 0; i < 5; i++) st32be(out + 4 * i, c->h[i]);
 }
 

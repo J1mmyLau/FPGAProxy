@@ -59,7 +59,8 @@ FLASH_BITSTREAM_OFFSET = 0x0000_0000   # Compressed bitstream (< 2.2 MB).
 FLASH_LINUX_OFFSET     = 0x0040_0000   # linux.bin with LiteX flash header (length + CRC32).
 
 # Integrated memories.
-ROM_SIZE   = 0x1_0000  # 64 KB BIOS.
+ROM_SIZE   = 0x8000    # 32 KB BIOS (~26 KB used): the 8 RAMB36 of the other half went to the MACs'
+                       # receive FIFOs (ETH_RX_FIFO_WORDS).
 SRAM_SIZE  = 0x2000    # 8 KB (BIOS data/stack, then the linux.bin loader).
 L2_SIZE    = 0x1_0000  # 64 KB write-back L2.
 
@@ -89,15 +90,37 @@ def add_common_constants(soc):
 AEAD_BUF_BASE = 0x8200_0000   # Uncached IO region.
 AEAD_BUF_SIZE = 0x2000        # 8 KB in-place buffer.
 
-def add_crypto(soc):
+def interleave_dma_bus():
+    """DMA bus with the masters' bursts in flight together (LiteX AXIArbiter interleave mode: AR /
+    AW arbitrated per request, the master's index in the upper ID bits, responses routed back by
+    them) instead of one master at a time, the coherent DMA port idle at every switch. Call before
+    the SoC is finalized: replaces axi.AXIInterconnectShared, which only the DMA bus uses (the main
+    bus is Wishbone). IDs: the masters' 1 bit + 3 index bits (5 readers, 5 writers) fit
+    VexiiRiscv's 4-bit DMA IDs. The readers (AXIBurstReader) only request what their FIFO holds,
+    so R needs no per-master buffer."""
+    from litex.soc.interconnect import axi
+    base = axi.AXIInterconnectShared
+    if getattr(base, "i9_interleave", False):
+        return
+    class AXIInterconnectSharedInterleaved(base):
+        i9_interleave = True
+        def __init__(self, masters, slaves, **kwargs):
+            kwargs.setdefault("interleave", True)
+            super().__init__(masters, slaves, **kwargs)
+    axi.AXIInterconnectShared = AXIInterconnectSharedInterleaved
+
+# X25519 engine (CSRs "x25519", crypto/x25519.py) next to the AEAD DMA engines; off: --no-x25519.
+WITH_X25519 = True
+
+def add_crypto(soc, stats=False):
     """ChaCha20-Poly1305 AEAD engine (CSRs "aead").
     With a coherent DMA bus (VexiiRiscv): DMA engine reading/writing main memory directly, plus an
-    AES-GCM DMA engine (CSRs "aesgcm", same command model).
+    AES-GCM DMA engine (CSRs "aesgcm", same command model) and the X25519 engine (CSRs "x25519").
     Otherwise: engine with an 8 KB buffer at AEAD_BUF_BASE that the CPU fills/drains."""
     if hasattr(soc, "dma_bus"):
         from crypto.chacha20poly1305_dma import ChaCha20Poly1305DMA
         from crypto.aesgcm_dma import AESGCMDMA
-        soc.aead = ChaCha20Poly1305DMA()
+        soc.aead = ChaCha20Poly1305DMA(stats=stats)   # (stats: cycle counters, simulation.)
         soc.dma_bus.add_master(name="aead_rd", master=soc.aead.rd_bus)
         soc.dma_bus.add_master(name="aead_wr", master=soc.aead.wr_bus)
         soc.add_constant("AEAD_DMA")
@@ -106,6 +129,9 @@ def add_crypto(soc):
         soc.aesgcm = AESGCMDMA()
         soc.dma_bus.add_master(name="aesgcm_rd", master=soc.aesgcm.rd_bus)
         soc.dma_bus.add_master(name="aesgcm_wr", master=soc.aesgcm.wr_bus)
+        if WITH_X25519:
+            from crypto.x25519 import X25519
+            soc.x25519 = X25519()
     else:
         from crypto.chacha20poly1305 import ChaCha20Poly1305
         soc.aead = ChaCha20Poly1305(buf_size=AEAD_BUF_SIZE)
@@ -183,7 +209,20 @@ def add_sdram_guarded(soc, name, phy, module, size, l2_cache_size):
 
 # Ethernet MACs ------------------------------------------------------------------------------------
 
-ETH_NBUFS = 128   # DMA RX buffers per MAC (2 KB each).
+# DMA RX buffers per MAC (2 KB each, in SDRAM; on the FPGA only the free / done index FIFOs). The
+# CPU polls the engines between other work: proxied downloads arrive in bursts at line rate (~1
+# frame / 12 us) while a poll can come 2-7 ms late (a hole filled: megabytes handed to the proxy at
+# once). With 128 (96 kept free) the WAN engine overflowed hundreds of frames per 25 MB download,
+# each loss stalling the sender; WAN 512 (384 kept free: ~4.7 ms at line rate, index FIFOs in block
+# RAM). The LAN (uploads, LAN-side retransmissions) overflowed a few frames in a whole test with
+# 512: 128 (LUT RAM, as before; the LUTs of 512 cost the CPU's critical path its slack at 100 MHz).
+ETH_NBUFS = {0: 128, 1: 512}
+# Receive FIFO per MAC (32-bit words), in front of the RX DMA: it can not back-pressure the PHY, so a
+# burst at line rate is dropped once the DMA (through the CPU's L2, shared with the CPU and the
+# crypto engines) falls behind by this much. On the board, with 8 KB, ~0.5% of a download through the
+# proxy was dropped at the WAN (Wi-Fi aggregates come in bursts of up to ~64 frames = 96 KB), which
+# held TCP to ~60 Mbit/s. WAN 32 KB, LAN 16 KB (uploads: the client's TSO bursts).
+ETH_RX_FIFO_WORDS = {0: 4096, 1: 8192}
 
 def add_eth(soc, index, phy, phy_cd, with_timing_constraints=True, fastpath=False, **kwargs):
     """MAC `index` (0: LAN, 1: WAN). With a coherent DMA bus (VexiiRiscv): MAC + DMA + checksum
@@ -194,13 +233,15 @@ def add_eth(soc, index, phy, phy_cd, with_timing_constraints=True, fastpath=Fals
         from migen import ClockDomainsRenamer
         from ethdma import EthDMA
         name = f"ethdma{index}"
+        nbufs = ETH_NBUFS.get(index, 128)
         mac = ClockDomainsRenamer({"eth_tx": phy_cd + "_tx", "eth_rx": phy_cd + "_rx"})(
-            EthDMA(phy, nbufs=ETH_NBUFS, fastpath=fastpath))
+            EthDMA(phy, nbufs=nbufs, fastpath=fastpath, rx_fifo_words=ETH_RX_FIFO_WORDS.get(index, 2048)))
         soc.add_module(name=name, module=mac)
         soc.dma_bus.add_master(name=f"{name}_rx", master=mac.rx_bus)
         soc.dma_bus.add_master(name=f"{name}_tx", master=mac.tx_bus)
+        soc.add_constant(f"ETHDMA{index}_NBUFS", nbufs)
         if index == 0:
-            soc.add_constant("ETHDMA_NBUFS", ETH_NBUFS)
+            soc.add_constant("ETHDMA_NBUFS", max(ETH_NBUFS.values()))   # (Presence: the DMA MACs.)
         if with_timing_constraints:
             soc.add_ethernet_timing_constraints(phy)
     else:
@@ -238,3 +279,24 @@ def add_dmacopy(soc):
     soc.dmacopy = DMACopy()
     soc.dma_bus.add_master(name="dmacopy_rd", master=soc.dmacopy.rd_bus)
     soc.dma_bus.add_master(name="dmacopy_wr", master=soc.dmacopy.wr_bus)
+
+# Die temperature / supply monitor (thermal protection in the firmware) ---------------------------
+
+XADC_ADCCLK_MAX = 26e6      # 7-series XADC: ADCCLK (DCLK / divider) <= 26 MHz (DS181).
+
+def add_xadc(soc, sys_clk_freq):
+    """XADC (LiteX S7SystemMonitor: temperature, VCCINT, VCCAUX, VCCBRAM CSRs, sampled
+    continuously). LiteX sets the ADC clock divider for 100 MHz (4): above 104 MHz ADCCLK would
+    exceed its limit, so the divider follows sys_clk."""
+    import math
+    from migen import Constant
+    from migen.fhdl.specials import Instance
+    from litex.soc.cores.xadc import S7SystemMonitor
+    soc.xadc = S7SystemMonitor()
+    div = max(2, math.ceil(sys_clk_freq / XADC_ADCCLK_MAX))
+    for s in soc.xadc._fragment.specials:
+        if isinstance(s, Instance) and s.of == "XADC":
+            for item in s.items:
+                if isinstance(item, Instance.Parameter) and item.name == "INIT_42":
+                    item.value = Constant((div & 0xff) << 8, 16)    # Config register 2: CD[15:8].
+    soc.add_constant("XADC_ADCCLK_DIV", div)

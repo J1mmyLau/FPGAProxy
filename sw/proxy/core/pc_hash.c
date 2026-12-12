@@ -68,11 +68,12 @@ void pc_sha256_update(pc_sha256_t *c, const uint8_t *m, size_t len) {
 
 void pc_sha256_final(pc_sha256_t *c, uint8_t out[32]) {
     uint64_t bits = c->len * 8;
-    uint8_t pad = 0x80, z = 0, l[8];
-    pc_sha256_update(c, &pad, 1);
-    while (c->n != 56) pc_sha256_update(c, &z, 1);
-    for (int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (56 - 8 * i));
-    pc_sha256_update(c, l, 8);
+    c->buf[c->n++] = 0x80;                          /* Padding in place (not byte by byte). */
+    if (c->n > 56) { memset(c->buf + c->n, 0, 64 - c->n); sha256_block(c->h, c->buf); c->n = 0; }
+    memset(c->buf + c->n, 0, 56 - c->n);
+    for (int i = 0; i < 8; i++) c->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha256_block(c->h, c->buf);
+    c->n = 0;
     for (int i = 0; i < 8; i++) st32be(out + 4 * i, c->h[i]);
 }
 

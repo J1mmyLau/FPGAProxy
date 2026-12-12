@@ -50,7 +50,7 @@ class AESGCMDMACore(LiteXModule):
 
         # # #
 
-        self.reader = reader = AXIBurstReader(rd_bus, fifo_depth=2*BURST)
+        self.reader = reader = AXIBurstReader(rd_bus, fifo_depth=4*BURST)   # (4 bursts in flight.)
         self.writer = writer = AXIBurstWriter(wr_bus, with_strb=True)
         self.wfifo  = wfifo  = stream.SyncFIFO([("data", 32), ("strb", 4)], 2*BURST)
         self.comb += wfifo.source.connect(writer.data)

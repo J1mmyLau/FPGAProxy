@@ -208,6 +208,69 @@ int main(int argc, char **argv) {
     }
     use_sg = 0;
 
+    /* simple-obfs http: request header before the first output, reply header skipped. ---------- */
+    {
+        const char *kv[] = {"cipher", "aes-128-gcm", "password", "test-password", "plugin", "obfs",
+                            "mode", "http", "host", "cdn.example.com", NULL};
+        pc_outbound_t ob;
+        const char *msg = NULL;
+        memset(&ob, 0, sizeof(ob)); ob.proto = p; ob.port = 8391;
+        for (const char *const *k = kv; k[0]; k += 2) p->configure(&ob, k[0], k[1], &msg);
+        CHECK(p->configure(&ob, NULL, NULL, &msg) == 0, "obfs http configure");
+        void *c = malloc(p->sess_size), *s = malloc(p->sess_size), *snap = malloc(p->sess_size);
+        for (int round = 0; round < 3; round++) {
+            size_t len = round == 0 ? 1 : (round == 1 ? 5000 : N), olen = 0;
+            p->init(c, &ob, &dst); p->init(s, &ob, NULL);
+            CHECK(p->tx_max(c, 300) == 0 && p->tx(c, data, 1, wire, 300) == 0, "obfs: no first output without room for its header");
+            size_t first = len < 1000 ? len : 1000;
+            size_t o1 = p->tx(c, data, first, wire, 8192);
+            char *end = o1 ? strstr((char *)wire, "\r\n\r\n") : NULL;
+            size_t hl = end ? (size_t)(end + 4 - (char *)wire) : 0;
+            const char *cl = end ? strstr((char *)wire, "Content-Length: ") : NULL;
+            int hdr_ok = end && !strncmp((char *)wire, "GET / HTTP/1.1\r\nHost: cdn.example.com:8391\r\nUser-Agent: curl/7.", 63)
+                         && strstr((char *)wire, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+                         && cl && (size_t)atol(cl + 16) == o1 - hl;
+            CHECK(hdr_ok, "obfs request header (%zu bytes, Content-Length = the %zu Shadowsocks bytes after it)", hl, o1 - hl);
+            size_t wl = o1 + encode(p, c, data + first, len - first, wire + o1);
+            int r = feed(p, s, wire + hl, wl - hl, out, &olen);
+            CHECK(r == 0 && olen == len + 15 && !memcmp(out + 15, data, len), "obfs upstream %zu bytes", len);
+            static const char reply[] = "HTTP/1.1 101 Switching Protocols\r\nServer: nginx/1.13.4\r\n"
+                "Date: Sat, 12 Dec 2026 04:00:00 GMT\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            memcpy(wire, reply, sizeof(reply) - 1);
+            wl = sizeof(reply) - 1 + encode(p, s, data, len, wire + sizeof(reply) - 1);
+            olen = 0;
+            r = feed(p, c, wire, wl, out, &olen);
+            CHECK(r == 0 && olen == len && !memcmp(out, data, len), "obfs downstream %zu bytes (reply header skipped)", len);
+        }
+        /* The header pending state is in the snapshot: a restored first encode replays. */
+        p->init(c, &ob, &dst);
+        size_t ss = p->snap_size ? p->snap_size : p->sess_size;
+        memcpy(snap, c, ss);
+        size_t a = p->tx(c, data, 500, wire, 4096);
+        memcpy(c, snap, ss);
+        uint8_t *again = malloc(4096);
+        size_t b = p->tx(c, data, 500, again, 4096);
+        char *e1 = strstr((char *)wire, "\r\n\r\n"), *e2 = strstr((char *)again, "\r\n\r\n");
+        CHECK(a && a == b && e1 && e2 && (e1 - (char *)wire) == (e2 - (char *)again),
+              "obfs snapshot restore: the request header goes out again (%zu bytes)", b);
+        free(again);
+        static const char *const bad[][8] = {
+            {"plugin", "obfs", NULL},                                     /* (No mode.) */
+            {"plugin", "obfs", "mode", "tls", NULL},
+            {"plugin", "v2ray-plugin", NULL},
+        };
+        for (int i = 0; i < 3; i++) {
+            pc_outbound_t o2;
+            memset(&o2, 0, sizeof(o2)); o2.proto = p; o2.port = 443; msg = NULL;
+            int rr = p->configure(&o2, "cipher", "aes-128-gcm", &msg) | p->configure(&o2, "password", "x", &msg);
+            for (const char *const *k = bad[i]; k[0]; k += 2) rr |= p->configure(&o2, k[0], k[1], &msg);
+            if (rr == 0) rr = p->configure(&o2, NULL, NULL, &msg);
+            CHECK(rr < 0, "obfs config refused: %s (%s)", bad[i][2] ? bad[i][3] : bad[i][1], msg ? msg : "");
+        }
+        free(c); free(s); free(snap);
+    }
+
     /* Shadowsocks 2022 / VMess: request generation, and no session without a clock. ------------ */
     {
         pc_outbound_t ob;

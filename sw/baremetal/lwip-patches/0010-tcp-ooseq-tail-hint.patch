@@ -1,0 +1,290 @@
+diff -ruN c/src/core/tcp.c d/src/core/tcp.c
+--- c/src/core/tcp.c	2026-12-11 18:37:27.197594641 +0800
++++ d/src/core/tcp.c	2026-12-12 05:25:27.991710439 +0800
+@@ -671,6 +671,7 @@
+     if (pcb->ooseq != NULL) {
+       tcp_segs_free(pcb->ooseq);
+     }
++    pcb->ooseq_last = pcb->ooseq_pos = NULL;
+ #endif /* TCP_QUEUE_OOSEQ */
+     tcp_backlog_accepted(pcb);
+     if (send_rst) {
+@@ -2499,6 +2500,7 @@
+ void
+ tcp_free_ooseq(struct tcp_pcb *pcb)
+ {
++  pcb->ooseq_last = pcb->ooseq_pos = NULL;
+   if (pcb->ooseq) {
+     tcp_segs_free(pcb->ooseq);
+     pcb->ooseq = NULL;
+diff -ruN c/src/core/tcp_in.c d/src/core/tcp_in.c
+--- c/src/core/tcp_in.c	2026-12-12 03:43:06.799205363 +0800
++++ d/src/core/tcp_in.c	2026-12-12 05:25:27.995710475 +0800
+@@ -1092,7 +1092,7 @@
+  * Called from tcp_receive()
+  */
+ static void
+-tcp_oos_insert_segment(struct tcp_seg *cseg, struct tcp_seg *next)
++tcp_oos_insert_segment(struct tcp_pcb *pcb, struct tcp_seg *cseg, struct tcp_seg *next)
+ {
+   struct tcp_seg *old_seg;
+ 
+@@ -1100,6 +1100,7 @@
+ 
+   if (TCPH_FLAGS(cseg->tcphdr) & TCP_FIN) {
+     /* received segment overlaps all following segments */
++    pcb->ooseq_last = pcb->ooseq_pos = NULL;
+     tcp_segs_free(next);
+     next = NULL;
+   } else {
+@@ -1114,6 +1115,12 @@
+       }
+       old_seg = next;
+       next = next->next;
++      if (old_seg == pcb->ooseq_last) {
++        pcb->ooseq_last = NULL;
++      }
++      if (old_seg == pcb->ooseq_pos) {
++        pcb->ooseq_pos = NULL;
++      }
+       tcp_seg_free(old_seg);
+     }
+     if (next &&
+@@ -1334,6 +1341,72 @@
+ }
+ #endif /* LWIP_TCP_SACK_RECOVERY */
+ 
++#if TCP_QUEUE_OOSEQ
++/* An out-of-sequence segment right after (or beyond) the last queued one, the usual case while
++ * holes are repaired: appended through the hint pcb->ooseq_last, without walking the queue. (The
++ * queue holds one segment per in-sequence range at least: hundreds when losses are scattered over
++ * a large window, and the walk for each segment then kept the receive path busy for milliseconds,
++ * the MAC's buffers overflowed, and more segments were lost.) The hint is set where a segment
++ * becomes the last one (first queued, appended in the walk), cleared where that segment is freed
++ * (delivered, covered by other data, tcp_free_ooseq). Returns 1 when the segment was dealt with. */
++/* Left edge of the in-sequence range holding seg: from the SACK blocks (each insertion stores its
++ * whole range there, merged ones included), else what was recorded. */
++static u32_t
++tcp_ooseq_range_left(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t recorded)
++{
++#if LWIP_TCP_SACK_OUT
++  u8_t i;
++  for (i = 0; (i < LWIP_TCP_MAX_SACK_NUM) && LWIP_TCP_SACK_VALID(pcb, i); i++) {
++    if (TCP_SEQ_LEQ(pcb->rcv_sacks[i].left, seg->tcphdr->seqno) &&
++        TCP_SEQ_LT(seg->tcphdr->seqno, pcb->rcv_sacks[i].right)) {
++      return pcb->rcv_sacks[i].left;
++    }
++  }
++#else
++  LWIP_UNUSED_ARG(pcb);
++  LWIP_UNUSED_ARG(seg);
++#endif /* LWIP_TCP_SACK_OUT */
++  return recorded;
++}
++
++static int
++tcp_ooseq_append(struct tcp_pcb *pcb)
++{
++  struct tcp_seg *last = pcb->ooseq_last;
++  u32_t end, beg;
++  if (last == NULL || last->next != NULL || (TCPH_FLAGS(last->tcphdr) & TCP_FIN) ||
++      (TCPH_FLAGS(inseg.tcphdr) & (TCP_FIN | TCP_SYN))) {
++    return 0;
++  }
++  end = last->tcphdr->seqno + last->len;
++  if (TCP_SEQ_LT(seqno, end) ||
++      TCP_SEQ_GT((u32_t)tcplen + seqno, pcb->rcv_nxt + (u32_t)pcb->rcv_wnd)) {
++    return 0;
++  }
++  beg = seqno == end ? tcp_ooseq_range_left(pcb, last, pcb->ooseq_last_beg) : seqno;
++  if (seqno == end && (u32_t)last->len + inseg.len <= 0xfff0U) {
++    pbuf_ref(inseg.p);
++    pbuf_cat(last->p, inseg.p);
++    last->len = (u16_t)(last->len + inseg.len);
++  } else {
++    struct tcp_seg *n = tcp_seg_copy(&inseg);
++    if (n == NULL) {
++      return 1;                 /* (Not queued, as in the walk.) */
++    }
++    last->next = n;
++    pcb->ooseq_last = last = n;
++  }
++  pcb->ooseq_last_beg = beg;
++#if LWIP_TCP_SACK_RECOVERY
++  tcp_stat_oo_fast++;
++#endif /* LWIP_TCP_SACK_RECOVERY */
++#if LWIP_TCP_SACK_OUT
++  tcp_add_sack(pcb, beg, last->tcphdr->seqno + last->len);
++#endif /* LWIP_TCP_SACK_OUT */
++  return 1;
++}
++#endif /* TCP_QUEUE_OOSEQ */
++
+ static void
+ tcp_receive(struct tcp_pcb *pcb)
+ {
+@@ -1742,6 +1815,7 @@
+             /* Received in-order FIN means anything that was received
+              * out of order must now have been received in-order, so
+              * bin the ooseq queue */
++            pcb->ooseq_last = pcb->ooseq_pos = NULL;
+             while (pcb->ooseq != NULL) {
+               struct tcp_seg *old_ooseq = pcb->ooseq;
+               pcb->ooseq = pcb->ooseq->next;
+@@ -1763,6 +1837,12 @@
+               }
+               tmp = next;
+               next = next->next;
++              if (tmp == pcb->ooseq_last) {
++                pcb->ooseq_last = NULL;
++              }
++              if (tmp == pcb->ooseq_pos) {
++                pcb->ooseq_pos = NULL;
++              }
+               tcp_seg_free(tmp);
+             }
+             /* Now trim right side of inseg if it overlaps with the first
+@@ -1862,6 +1942,12 @@
+           }
+ 
+           pcb->ooseq = cseg->next;
++          if (cseg == pcb->ooseq_last) {
++            pcb->ooseq_last = NULL;
++          }
++          if (cseg == pcb->ooseq_pos) {
++            pcb->ooseq_pos = NULL;
++          }
+           tcp_seg_free(cseg);
+         }
+         if (rd_joined) {
+@@ -1928,6 +2014,10 @@
+             pcb->rcv_sacks[0].right = seqno + inseg.len;
+           }
+ #endif /* LWIP_TCP_SACK_OUT */
++          pcb->ooseq_last = pcb->ooseq;
++          pcb->ooseq_last_beg = seqno;
++        } else if (tcp_ooseq_append(pcb)) {
++          /* Appended after the last segment. */
+         } else {
+           /* If the queue is not empty, we walk through the queue and
+              try to find a place where the sequence number of the
+@@ -1948,7 +2038,24 @@
+ #endif /* LWIP_TCP_SACK_OUT */
+           struct tcp_seg *next, *prev = NULL;
+           u8_t joined = 0;
+-          for (next = pcb->ooseq; next != NULL; next = next->next) {
++          struct tcp_seg *start = pcb->ooseq;
++          /* Beyond the segment where the previous one went (resent pieces come in order, each
++             filling the next hole): the walk starts there, as if it had come that far. */
++          if (pcb->ooseq_pos != NULL && pcb->ooseq_pos->next != NULL &&
++              TCP_SEQ_GEQ(seqno, pcb->ooseq_pos->tcphdr->seqno + pcb->ooseq_pos->len)) {
++            prev = pcb->ooseq_pos;
++            start = prev->next;
++#if LWIP_TCP_SACK_OUT
++            sackbeg = tcp_ooseq_range_left(pcb, prev, pcb->ooseq_pos_beg);
++#endif /* LWIP_TCP_SACK_OUT */
++          }
++#if LWIP_TCP_SACK_RECOVERY
++          tcp_stat_oo_walks++;
++#endif /* LWIP_TCP_SACK_RECOVERY */
++          for (next = start; next != NULL; next = next->next) {
++#if LWIP_TCP_SACK_RECOVERY
++            tcp_stat_oo_steps++;
++#endif /* LWIP_TCP_SACK_RECOVERY */
+             if (seqno == next->tcphdr->seqno) {
+               /* The sequence number of the incoming segment is the
+                  same as the sequence number of the segment on
+@@ -1975,7 +2082,7 @@
+                   } else {
+                     pcb->ooseq = cseg;
+                   }
+-                  tcp_oos_insert_segment(cseg, next);
++                  tcp_oos_insert_segment(pcb, cseg, next);
+                 }
+                 break;
+               } else {
+@@ -1994,7 +2101,7 @@
+                   struct tcp_seg *cseg = tcp_seg_copy(&inseg);
+                   if (cseg != NULL) {
+                     pcb->ooseq = cseg;
+-                    tcp_oos_insert_segment(cseg, next);
++                    tcp_oos_insert_segment(pcb, cseg, next);
+                   }
+                   break;
+                 }
+@@ -2015,7 +2122,7 @@
+                       pbuf_realloc(prev->p, prev->len);
+                     }
+                     prev->next = cseg;
+-                    tcp_oos_insert_segment(cseg, next);
++                    tcp_oos_insert_segment(pcb, cseg, next);
+                   }
+                   break;
+                 }
+@@ -2053,9 +2160,19 @@
+                   pbuf_cat(next->p, inseg.p);
+                   next->len = (u16_t)(next->len + inseg.len);
+                   joined = 1;
++                  pcb->ooseq_last = next;
++#if LWIP_TCP_SACK_OUT
++                  pcb->ooseq_last_beg = sackbeg;
++#endif /* LWIP_TCP_SACK_OUT */
+                   break;
+                 }
+                 next->next = tcp_seg_copy(&inseg);
++                pcb->ooseq_last = next->next != NULL ? next->next : next;
++#if LWIP_TCP_SACK_OUT
++                /* (Contiguous with the old last one, possibly once that one is trimmed below.) */
++                pcb->ooseq_last_beg = (next->next != NULL &&
++                                       TCP_SEQ_GT(seqno, next->tcphdr->seqno + next->len)) ? seqno : sackbeg;
++#endif /* LWIP_TCP_SACK_OUT */
+                 if (next->next != NULL) {
+                   if (TCP_SEQ_GT(next->tcphdr->seqno + next->len, seqno)) {
+                     /* We need to trim the last segment. */
+@@ -2114,6 +2231,12 @@
+             }
+           }
+ #endif /* LWIP_TCP_SACK_OUT */
++          {
++            /* Where this segment went (or the one already there): the next walk can start there. */
++            struct tcp_seg *at = prev == NULL ? pcb->ooseq : (prev->next != NULL ? prev->next : prev);
++            pcb->ooseq_pos = at;
++            pcb->ooseq_pos_beg = at != NULL ? tcp_ooseq_range_left(pcb, at, at->tcphdr->seqno) : 0;
++          }
+         }
+ #if defined(TCP_OOSEQ_BYTES_LIMIT) || defined(TCP_OOSEQ_PBUFS_LIMIT)
+         {
+diff -ruN c/src/core/tcp_out.c d/src/core/tcp_out.c
+--- c/src/core/tcp_out.c	2026-12-12 03:43:05.679195176 +0800
++++ d/src/core/tcp_out.c	2026-12-12 05:25:27.987710402 +0800
+@@ -1660,6 +1660,7 @@
+ #if LWIP_TCP_SACK_RECOVERY
+ u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
+ u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++u32_t tcp_stat_oo_fast, tcp_stat_oo_walks, tcp_stat_oo_steps;
+ 
+ /**
+  * Resend [seq, seq + len) of an unacked segment (part of a hole the peer reported) in a segment of
+diff -ruN c/src/include/lwip/tcp.h d/src/include/lwip/tcp.h
+--- c/src/include/lwip/tcp.h	2026-12-12 03:43:05.671195102 +0800
++++ d/src/include/lwip/tcp.h	2026-12-12 05:25:27.983710366 +0800
+@@ -355,6 +355,10 @@
+   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
+ #if TCP_QUEUE_OOSEQ
+   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
++  struct tcp_seg *ooseq_last; /* Hint: the last of them (NULL: unknown; see tcp_ooseq_append). */
++  u32_t ooseq_last_beg;     /* Where the in-sequence range ending with it starts (its SACK). */
++  struct tcp_seg *ooseq_pos; /* Hint: where the last segment went in a walk (NULL: unknown). */
++  u32_t ooseq_pos_beg;      /* Where the in-sequence range holding it starts. */
+ #endif /* TCP_QUEUE_OOSEQ */
+ 
+   struct pbuf *refused_data; /* Data previously received but not yet taken by upper layer */
+@@ -503,6 +507,8 @@
+    received out of order, already received (duplicates), outside the window. */
+ extern u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
+ extern u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++/* Out-of-sequence queue: segments appended at its end through the hint, walks, walk steps. */
++extern u32_t tcp_stat_oo_fast, tcp_stat_oo_walks, tcp_stat_oo_steps;
+ #endif /* LWIP_TCP_SACK_RECOVERY */
+ 
+ err_t            tcp_tcp_get_tcp_addrinfo(struct tcp_pcb *pcb, int local, ip_addr_t *addr, u16_t *port);

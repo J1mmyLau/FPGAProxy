@@ -270,7 +270,7 @@ static void from_lan(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_ad
     int kind = U_DIRECT;
     if (t >= 0) {
         const pc_outbound_t *ob = &cfg->outbounds[t];
-        if (!ob->udp || !gen->ob_ok[t] || (!ob->proto->udp_encode && !ob->proto->init_udp) ||
+        if (!ob->udp || ob->dialer || !gen->ob_ok[t] || (!ob->proto->udp_encode && !ob->proto->init_udp) ||
             (ob->proto->init_udp && !ob->proto->udp_encode && p->tot_len > PC_UDP_STREAM_MAX)) {
             n_noudp++; pbuf_free(p); return;
         }

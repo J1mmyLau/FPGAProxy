@@ -28,7 +28,7 @@ from crypto.chacha20poly1305 import ChaCha20Block, Poly1305, OP_INIT, OP_AAD, OP
 from crypto.realign import SGReader, WriteAligner, words_for
 
 class ChaCha20Poly1305DMACore(LiteXModule):
-    def __init__(self, rd_bus, wr_bus):
+    def __init__(self, rd_bus, wr_bus, stats=False):
         aw = 30                            # Word addresses.
 
         # Command interface.
@@ -48,7 +48,7 @@ class ChaCha20Poly1305DMACore(LiteXModule):
 
         # # #
 
-        self.reader = reader = AXIBurstReader(rd_bus, fifo_depth=2*BURST)
+        self.reader = reader = AXIBurstReader(rd_bus, fifo_depth=4*BURST)   # (4 bursts in flight.)
         self.writer = writer = AXIBurstWriter(wr_bus, with_strb=True)
         wfifo = stream.SyncFIFO([("data", 32), ("strb", 4)], 2*BURST)
         self.wfifo = wfifo
@@ -79,7 +79,8 @@ class ChaCha20Poly1305DMACore(LiteXModule):
         kidx      = Signal(4)
         ks_cur    = [Signal(32) for _ in range(16)]
         ks_valid  = Signal()               # ks_cur holds the keystream of the current block.
-        ks_next   = Signal()               # chacha is computing / holds the next block.
+        ks_held   = Signal()               # chacha's output holds the next block (not taken yet).
+        ks_words  = Signal(16)             # Words of the segment covered by the blocks started.
         blk       = [Signal(32) for _ in range(4)]
         bidx      = Signal(2)
         is_update = Signal()
@@ -109,16 +110,6 @@ class ChaCha20Poly1305DMACore(LiteXModule):
         ]
         self.sync += If(writer.cmd.valid & writer.cmd.ready, w_issued.eq(w_issued + writer.cmd.n))
 
-        # Keystream: latch each block, then immediately compute the next one.
-        need_ks = Signal()
-        self.sync += [
-            If(chacha.done & ~use_ctr0,
-                [ks_cur[i].eq(chacha.ks[i]) for i in range(16)],
-                ks_valid.eq(1),
-                ks_next.eq(0),
-                blk_ctr.eq(blk_ctr + 1),
-            ),
-        ]
 
         self.sync += If(wfifo.sink.valid & wfifo.sink.ready, w_pushed.eq(w_pushed + 1))
 
@@ -144,6 +135,9 @@ class ChaCha20Poly1305DMACore(LiteXModule):
             wal.sink.strb.eq(be),
             wal.sink.last.eq(widx + 1 == nwords),
         ]
+
+        word_go = Signal()                 # WORD: a word is taken this cycle.
+        self.comb += word_go.eq(rsrc.valid & (~is_update | (ks_valid & wal.sink.ready)))
 
         fsm = FSM(reset_state="IDLE")
         self.fsm = fsm
@@ -210,6 +204,9 @@ class ChaCha20Poly1305DMACore(LiteXModule):
         fsm.act("UPD_KS",
             If(~chacha.busy,
                 chacha.start.eq(1),
+                NextValue(blk_ctr, blk_ctr + 1),
+                NextValue(ks_words, 16),
+                NextValue(ks_held, 0),
                 NextValue(ks_valid, 0),
                 NextValue(kidx, 0),
                 NextState("WORD"),
@@ -217,18 +214,13 @@ class ChaCha20Poly1305DMACore(LiteXModule):
         )
         # One word per cycle when the input word, keystream and writer FIFO are available.
         fsm.act("WORD",
-            If(rsrc.valid & (~is_update | (ks_valid & wal.sink.ready)),
+            If(word_go,
                 rsrc.ready.eq(1),
                 If(is_update, wal.sink.valid.eq(1)),
                 Case(bidx, {i: NextValue(blk[i], mac_word) for i in range(4)}),
                 NextValue(bidx, bidx + 1),
                 NextValue(widx, widx + 1),
                 NextValue(kidx, kidx + 1),
-                If(is_update & (kidx == 15),
-                    NextValue(ks_valid, 0),
-                    # Prefetch the next block if this segment continues.
-                    If(widx + 1 < nwords, chacha.start.eq(1)),
-                ),
                 If((bidx == 3) | (widx + 1 == nwords), NextState("MAC")),
             )
         )
@@ -256,12 +248,59 @@ class ChaCha20Poly1305DMACore(LiteXModule):
         fsm.act("FIN_TAG", If(poly.ready, poly.finish.eq(1), NextState("FIN_WAIT")))
         fsm.act("FIN_WAIT", If(poly.ready, NextValue(auto_mode, 0), NextState("IDLE")))
 
+        # Keystream, double-buffered: ks_cur is the block in use; the ChaCha20 core computes the
+        # next one meanwhile (41 cycles, the word loop takes >= 16 + the Poly1305 waits) and holds
+        # it in its output (ks_held) until the last word of the current block is taken. Blocks are
+        # started only for words of this segment (blk_ctr: the next block to start).
+        fresh   = Signal()
+        last_w  = Signal()
+        ks_take = Signal()
+        ks_go   = Signal()
+        self.comb += [
+            fresh.eq(chacha.done & ~use_ctr0),
+            last_w.eq(fsm.ongoing("WORD") & word_go & is_update & (kidx == 15)),
+            ks_take.eq((fresh & (~ks_valid | last_w)) | (last_w & ks_held)),
+            ks_go.eq(ks_take & (ks_words < nwords)),
+            If(ks_go, chacha.start.eq(1)),
+        ]
+        self.sync += [
+            If(ks_take,
+                [ks_cur[i].eq(chacha.ks[i]) for i in range(16)],
+                ks_valid.eq(1),
+                ks_held.eq(0),
+            ).Elif(fresh,
+                ks_held.eq(1),
+            ).Elif(last_w,
+                ks_valid.eq(0),
+            ),
+            If(ks_go, blk_ctr.eq(blk_ctr + 1), ks_words.eq(ks_words + 16)),
+        ]
+
+        # Statistics (simulation builds): busy cycles, and where the word loop waits.
+        if stats:
+            self.st_busy, self.st_in, self.st_ks, self.st_out, self.st_mac, self.st_drain = \
+                st = [Signal(32) for _ in range(6)]
+            word = fsm.ongoing("WORD")
+            self.sync += [
+                If(self.busy, st[0].eq(st[0] + 1)),
+                If(word & ~rsrc.valid, st[1].eq(st[1] + 1)),
+                If(word & rsrc.valid & is_update & ~ks_valid, st[2].eq(st[2] + 1)),
+                If(word & rsrc.valid & is_update & ks_valid & ~wal.sink.ready, st[3].eq(st[3] + 1)),
+                If(fsm.ongoing("MAC") & ~poly.ready, st[4].eq(st[4] + 1)),
+                If(fsm.ongoing("DRAIN"), st[5].eq(st[5] + 1)),
+            ]
+
 class ChaCha20Poly1305DMA(LiteXModule):
     """CSR-controlled engine; rd_bus/wr_bus must be added as masters of the (coherent) DMA bus."""
-    def __init__(self, address_width=32):
+    def __init__(self, address_width=32, stats=False):
         self.rd_bus = AXIInterface(data_width=32, address_width=address_width, id_width=1, mode="r")
         self.wr_bus = AXIInterface(data_width=32, address_width=address_width, id_width=1, mode="w")
-        self.core = core = ChaCha20Poly1305DMACore(self.rd_bus, self.wr_bus)
+        self.core = core = ChaCha20Poly1305DMACore(self.rd_bus, self.wr_bus, stats=stats)
+        if stats:   # Cycles: busy; word loop waiting for input / keystream / output room; Poly1305; drain.
+            for n in ("busy", "in", "ks", "out", "mac", "drain"):
+                c = CSRStatus(32, name=f"st_{n}")
+                setattr(self, f"_st_{n}", c)
+                self.comb += c.status.eq(getattr(core, f"st_{n}"))
 
         key_csrs   = [CSRStorage(32, name=f"key{i}",   description=f"Key word {i} (LE).") for i in range(8)]
         nonce_csrs = [CSRStorage(32, name=f"nonce{i}", description=f"Nonce word {i} (LE).") for i in range(3)]

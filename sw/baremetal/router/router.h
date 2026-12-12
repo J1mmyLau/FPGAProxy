@@ -8,6 +8,7 @@
 
 uint32_t i9_now_ms(void);
 uint64_t i9_cycles(void);
+void     i9_sleep_until(uint64_t cycles);   /* WFI until mtime reaches it (thermal throttling). */
 uint32_t i9_rand32(void);
 void     i9_prof_mark(void);      /* PROFILE builds: start of a transfer's profile window. */
 
@@ -21,6 +22,7 @@ typedef struct cfg_gen {
     pc_config_t *cfg;
     ip_addr_t    ob_ip[PC_MAX_OUTBOUNDS];     /* Proxy server addresses (resolved). */
     uint8_t      ob_ok[PC_MAX_OUTBOUNDS];
+    uint16_t     ob_delay[PC_MAX_OUTBOUNDS];  /* Health checks (probe.c): ms, PC_DELAY_*. */
     uint32_t     refs, id;
 } cfg_gen_t;
 cfg_gen_t *cfg_current(void);
@@ -35,6 +37,11 @@ void control_stats(void);
 int  flash_save_config(const char *text, size_t len);   /* 0: written and verified. */
 int  flash_writable(void);
 const char *flash_config_text(void);                     /* Stored configuration, NULL if none. */
+
+/* Health checks of url-test / fallback groups (probe.c). */
+void probe_poll(int wan_ready);
+void probe_kick(void);                  /* A proxy connection failed: check soon. */
+void probe_stats(void);
 
 int  proxy_start(struct netif *lan, struct netif *wan);
 void proxy_poll(void);
@@ -68,5 +75,10 @@ int  tcp_nat_icmp(struct pbuf *p, struct netif *inp);    /* ICMP error about a N
 void tcp_nat_poll(void);
 void tcp_nat_stats(void);
 void tcp_nat_flush(void);
+
+/* X25519 engine (x25519_hw.c): boot self-test, then pc_x25519() uses it. Microseconds per scalar
+ * multiplication measured at boot (0: no engine). */
+void x25519_hw_init(void);
+extern int x25519_hw_us, x25519_sw_us;
 
 #endif

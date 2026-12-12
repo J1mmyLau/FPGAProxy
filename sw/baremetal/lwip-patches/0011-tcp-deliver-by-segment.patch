@@ -1,0 +1,116 @@
+diff -ruN d/src/core/tcp_in.c e/src/core/tcp_in.c
+--- d/src/core/tcp_in.c	2026-12-12 05:25:27.995710475 +0800
++++ e/src/core/tcp_in.c	2026-12-12 05:37:08.466108374 +0800
+@@ -84,6 +84,48 @@
+ 
+ static u8_t recv_flags;
+ static struct pbuf *recv_data;
++#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
++/* recv_data is segment chains linked one after the other, each with its own tot_len (rewriting
++   them all for the whole chain took a pass over every pbuf, splitting it in 64 KB pieces two
++   more, for each hole filled: the receive path then kept the MACs waiting for milliseconds). */
++static u8_t recv_by_seg;
++
++/* Cut p after its first segment chain: where a pbuf's tot_len is its len (the last one of a
++   chain), empty pbufs after it included. */
++static void
++tcp_split_seg(struct pbuf *p, struct pbuf **rest)
++{
++  struct pbuf *i = p;
++  while (i->next != NULL && i->tot_len != i->len) {
++    i = i->next;
++  }
++  while (i->next != NULL && i->next->tot_len == 0) {
++    i = i->next;
++  }
++  *rest = i->next;
++  i->next = NULL;
++  if (*rest != NULL && (p->flags & PBUF_FLAG_TCP_FIN)) {
++    (*rest)->flags |= PBUF_FLAG_TCP_FIN;
++  }
++}
++#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
++
++#if TCP_QUEUE_OOSEQ
++/* tot_len of every pbuf as for one chain (mod 2^16, as pbuf_split_64k expects). */
++static void
++tcp_chain_tot_len(struct pbuf *p)
++{
++  u32_t left = 0;
++  struct pbuf *q;
++  for (q = p; q != NULL; q = q->next) {
++    left += q->len;
++  }
++  for (q = p; q != NULL; q = q->next) {
++    q->tot_len = (u16_t)left;
++    left -= q->len;
++  }
++}
++#endif /* TCP_QUEUE_OOSEQ */
+ 
+ #if LWIP_TCP_SACK_RECOVERY
+ /* SACK blocks of the segment being processed (tcp_parseopt). */
+@@ -442,6 +484,9 @@
+     inseg.tcphdr = tcphdr;
+ 
+     recv_data = NULL;
++#if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
++    recv_by_seg = 0;
++#endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+     recv_flags = 0;
+     recv_acked = 0;
+ 
+@@ -509,7 +554,11 @@
+ #if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+         while (recv_data != NULL) {
+           struct pbuf *rest = NULL;
+-          pbuf_split_64k(recv_data, &rest);
++          if (recv_by_seg) {
++            tcp_split_seg(recv_data, &rest);
++          } else {
++            pbuf_split_64k(recv_data, &rest);
++          }
+ #else /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+         if (recv_data != NULL) {
+ #endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+@@ -543,7 +592,17 @@
+           if (err != ERR_OK) {
+ #if TCP_QUEUE_OOSEQ && LWIP_WND_SCALE
+             if (rest != NULL) {
+-              pbuf_cat(recv_data, rest);
++              if (recv_by_seg) {
++                /* (Kept as one chain: tot_len for all of it.) */
++                struct pbuf *q = recv_data;
++                while (q->next != NULL) {
++                  q = q->next;
++                }
++                q->next = rest;
++                tcp_chain_tot_len(recv_data);
++              } else {
++                pbuf_cat(recv_data, rest);
++              }
+             }
+ #endif /* TCP_QUEUE_OOSEQ && LWIP_WND_SCALE */
+             pcb->refused_data = recv_data;
+@@ -1951,16 +2010,11 @@
+           tcp_seg_free(cseg);
+         }
+         if (rd_joined) {
+-          /* tot_len as pbuf_cat leaves it (mod 2^16: pbuf_split_64k cuts the chain later). */
+-          u32_t left = 0;
+-          struct pbuf *q;
+-          for (q = recv_data; q != NULL; q = q->next) {
+-            left += q->len;
+-          }
+-          for (q = recv_data; q != NULL; q = q->next) {
+-            q->tot_len = (u16_t)left;
+-            left -= q->len;
+-          }
++#if LWIP_WND_SCALE
++          recv_by_seg = 1;          /* (tcp_input hands the chains over one by one.) */
++#else
++          tcp_chain_tot_len(recv_data);
++#endif
+         }
+ #if LWIP_TCP_SACK_OUT
+         if (pcb->flags & TF_SACK) {

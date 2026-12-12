@@ -10,6 +10,11 @@
  * or the lwIP heap is full the pump just pauses: the protocol session is restored from a snapshot
  * taken before the encode/decode, nothing is lost, and the connection is retried later. Under RX
  * buffer pressure, held data is moved out of the MAC's DMA buffers into the heap.
+ *
+ * Chained outbounds ("dialer-proxy"): a connection routed to one connects to a listener on the
+ * loopback interface instead of the proxy server; that connection (a chain hop) is relayed through
+ * the dialer-proxy target to the chained proxy's server. Two connections, each with its own
+ * protocol session: everything else (flow control, steps gathered, undo) is the usual relay.
  */
 #include <string.h>
 #include <stdio.h>
@@ -22,6 +27,7 @@
 #include "lwip/prot/ip4.h"
 #include "lwip/prot/tcp.h"
 #include "lwip/prot/udp.h"
+#include <generated/csr.h>
 #include "i9_hooks.h"
 #include "router.h"
 #include "pc_config.h"
@@ -38,6 +44,15 @@
 #define HEAP_RESERVE  (256 * 1024)     /* Heap kept for control segments, RX compaction, new pcbs. */
 #define SMALL_STEP    (16 * 1024 + 512)  /* Larger protocol steps are gathered per connection. */
 #define PERIOD_MS     50
+#define WND_MAX       (2 * 1024 * 1024)  /* A connection's receive window / send buffer, at most. */
+#define WND_BUDGET    (3 * 1024 * 1024)  /* Their growth above the defaults, all connections. */
+#define WND_IDLE_MS   2000               /* Idle this long: back to the defaults. */
+#define RTT_MIN       (CONFIG_CLOCK_FREQUENCY / 10000)   /* 100 us */
+/* Segmentation offload: connections whose MSS is the Ethernet one send segments of GSO_MSS, cut
+ * into frames by the MAC driver (netif_ethdma.c): lwIP's per-segment work once per 11 frames. */
+#ifdef ETHDMA_NBUFS
+#define GSO_MSS       (11 * TCP_MSS)
+#endif
 
 enum { S_SNIFF, S_CONNECT, S_RELAY, S_DEAD };
 
@@ -47,11 +62,25 @@ typedef struct pconn {
     const pc_proto_t *proto;
     void            *sess;
     cfg_gen_t       *gen;            /* Configuration the connection was routed with (held). */
-    struct pbuf     *c_in;           /* From client, not yet forwarded. */
-    struct pbuf     *r_in;           /* From remote, not yet decoded/forwarded. */
+    /* Received, not yet forwarded / decoded: pbuf chains with a tail and a 32-bit length (a window
+     * above 64 KB holds more than the 16-bit tot_len of a chain counts: only each pbuf's len and
+     * next are meaningful in them). */
+    struct pbuf     *c_in, *c_tail;  /* From client. */
+    struct pbuf     *r_in, *r_tail;  /* From remote. */
+    uint32_t         c_len, r_len;
     uint8_t         *big;            /* Large protocol step being gathered / its plaintext. */
     uint32_t         big_have, big_off, big_len;
     uint32_t         r_credit;       /* Bytes at the front of r_in already given back to the window. */
+    uint32_t         c_wnd, r_wnd;   /* Window credit to return at the end of the pump (one update). */
+    /* Remote side window / send buffer tuning (wnd_tune): its receive window limit, send buffer
+     * above TCP_SND_BUF, RTT (cycles, from the handshake), epoch start and bytes in / acked in it. */
+    uint32_t         r_wmax, s_extra, rtt, ep_t0, ep_in, ep_acked;
+    /* Seen in the epoch: the send buffer full with everything in flight while the client had
+     * more (ep_sfull): the buffer is the limit even when the handshake RTT is short of the loaded
+     * one (queues on the path). (Its receive side twin, "the remote used up the announced window",
+     * also fires when only the window updates lag behind a busy CPU: it grew windows in the
+     * simulation, RTT ~0, and cost a quarter of the download speed.) */
+    uint8_t          ep_sfull;
     uint32_t         deadline, last;
     uint32_t         t0, nup, ndown; /* Perf: start cycle (low 32 bits), bytes per direction. */
     ip4_addr_t       odst;
@@ -61,10 +90,15 @@ typedef struct pconn {
     uint8_t          kill;           /* 1: close, 2: abort (done from proxy_poll). */
     uint8_t          pend;           /* On the pending list (pump at the end of the pass). */
     struct pconn    *pend_next;
+    int16_t          via;            /* Chain hop: routed to this target + 1 (not by the rules). */
     char             host[96];
 } pconn_t;
 
 static uint16_t redir_port;
+#define CHAIN_PORT     7893            /* Listener of the chain hops, on 127.0.0.1. */
+#define CHAIN_PENDING  32              /* Chained connections connecting to it at the same time. */
+static struct { u16_t port; struct pconn *pc; } chain_wait[CHAIN_PENDING];
+static uint32_t n_chained;
 static struct netif *lan_if, *wan_if;
 static struct tcp_pcb_listen *catchall;
 static pconn_t *conns;
@@ -74,6 +108,7 @@ static uint32_t n_active, n_total, n_rejected, n_failed, n_evicted, n_paused, pe
 static uint32_t n_err_c[3], n_err_r[3], n_codec, n_idle;
 static inline int err_class(err_t e) { return e == ERR_RST ? 0 : e == ERR_ABRT ? 1 : 2; }
 static uint32_t kill_pending;
+static uint32_t wnd_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
 static uint64_t bytes_up, bytes_down;
 
 /* Shared buffers. enc sits 2 bytes past a word boundary: a protocol chunk's payload after a 2-byte
@@ -152,16 +187,58 @@ static size_t room_of(struct tcp_pcb *pcb) {
     return room < 64 ? 0 : room;
 }
 
-/* Copy a chain out of the MAC's DMA buffers into one heap pbuf (when RX buffers run low). */
-static struct pbuf *compact(struct pbuf *p) {
-    if (!p || !(p->flags & PBUF_FLAG_IS_CUSTOM) || heap_free() < HEAP_RESERVE / 2 + p->tot_len) return p;
-    struct pbuf *q = pbuf_clone(PBUF_RAW, PBUF_RAM, p);
-    if (!q) return p;
-    pbuf_free(p);
-    return q;
+/* Input queues --------------------------------------------------------------------------------- */
+
+static void q_drop(struct pbuf **h, struct pbuf **t, uint32_t *len, uint32_t n);
+static void q_add(struct pbuf **h, struct pbuf **t, uint32_t *len, struct pbuf *p) {
+    struct pbuf *e = p;
+    *len += p->tot_len;
+    while (e->next) e = e->next;
+    if (*h) (*t)->next = p; else *h = p;
+    *t = e;
+    q_drop(h, t, len, 0);                /* (Empty pbufs at the front.) */
+}
+/* Free n bytes from the front (and empty pbufs there). */
+static void q_drop(struct pbuf **h, struct pbuf **t, uint32_t *len, uint32_t n) {
+    struct pbuf *p = *h;
+    *len -= n;
+    while (p && (n || !p->len)) {
+        if (n >= p->len) { struct pbuf *f = p; n -= p->len; p = p->next; f->next = NULL; pbuf_free(f); }
+        else { pbuf_remove_header(p, (u16_t)n); n = 0; }
+    }
+    *h = p;
+    if (!p) *t = NULL;
+}
+static void q_free(struct pbuf **h, struct pbuf **t, uint32_t *len) {
+    if (*h) pbuf_free(*h);
+    *h = *t = NULL; *len = 0;
+}
+#define C_ADD(pc, p)  q_add(&(pc)->c_in, &(pc)->c_tail, &(pc)->c_len, (p))
+#define R_ADD(pc, p)  q_add(&(pc)->r_in, &(pc)->r_tail, &(pc)->r_len, (p))
+#define C_DROP(pc, n) q_drop(&(pc)->c_in, &(pc)->c_tail, &(pc)->c_len, (n))
+#define R_DROP(pc, n) q_drop(&(pc)->r_in, &(pc)->r_tail, &(pc)->r_len, (n))
+
+/* Copy what a queue holds in the MAC's DMA buffers into heap pbufs (when RX buffers run low). */
+static void compact(struct pbuf **h, struct pbuf **t) {
+    struct pbuf **pp = h;
+    for (struct pbuf *p = *h; p; pp = &p->next, p = p->next) {
+        if (!(p->flags & PBUF_FLAG_IS_CUSTOM) || !p->len) continue;
+        if (heap_free() < HEAP_RESERVE / 2 + p->len) break;
+        struct pbuf *q = pbuf_alloc(PBUF_RAW, p->len, PBUF_RAM);
+        if (!q) break;
+        memcpy(q->payload, p->payload, p->len);
+        q->next = p->next;
+        *pp = q;
+        if (*t == p) *t = q;
+        p->next = NULL;
+        pbuf_free(p);
+        p = q;
+    }
 }
 
 /* Connection teardown ------------------------------------------------------------------------- */
+
+static void wnd_flush(struct tcp_pcb *pcb, uint32_t *w);
 
 static void pcb_detach(struct tcp_pcb *pcb) {
     tcp_arg(pcb, NULL); tcp_recv(pcb, NULL); tcp_sent(pcb, NULL); tcp_err(pcb, NULL);
@@ -176,24 +253,49 @@ static void conn_kill(pconn_t *pc, int abort) {
     }
 }
 
+static void chain_forget(pconn_t *pc) {
+    for (int i = 0; i < CHAIN_PENDING; i++) if (chain_wait[i].pc == pc) chain_wait[i].pc = NULL;
+}
+
 static void conn_kill_now(pconn_t *pc) {
     int abort = pc->kill == 2;
     if (pc->state == S_DEAD) return;
+    chain_forget(pc);
     if (pc->kill) kill_pending--;
     if (pc->nup + pc->ndown >= 65536) {
         uint32_t cyc = (uint32_t)i9_cycles() - pc->t0;
-        printf("perf: %s %s up %lu B down %lu B in %lu kcycles\n",
+#ifdef I9_PROFILE
+        { void i9_prof_freeze(void); i9_prof_freeze(); }
+#endif
+        printf("perf: %s %s up %lu B down %lu B in %lu kcycles (rtt %lu us, window %lu KB, send buffer %lu KB"
+#if LWIP_TCP_SACK_RECOVERY
+            ", losses so far: fast %lu holes %lu rto %lu busy %lu lost %lu; received out of order %lu dup %lu"
+            ", queued at the end %lu, walks %lu steps %lu"
+#endif
+            ")\n",
             pc->host[0] ? pc->host : ip4addr_ntoa(&pc->odst),
             pc->target >= 0 ? pc->gen->cfg->outbounds[pc->target].name : "DIRECT",
-            (unsigned long)pc->nup, (unsigned long)pc->ndown, (unsigned long)(cyc / 1000));
+            (unsigned long)pc->nup, (unsigned long)pc->ndown, (unsigned long)(cyc / 1000),
+            (unsigned long)(pc->rtt / (CONFIG_CLOCK_FREQUENCY / 1000000)), (unsigned long)(pc->r_wmax >> 10),
+            (unsigned long)((TCP_SND_BUF + pc->s_extra) >> 10)
+#if LWIP_TCP_SACK_RECOVERY
+            , (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
+            (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost, (unsigned long)tcp_stat_rx_ooo,
+            (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_oo_fast, (unsigned long)tcp_stat_oo_walks,
+            (unsigned long)tcp_stat_oo_steps
+#endif
+            );
 #ifdef I9_PROFILE
         { extern volatile int i9_stats_request; i9_stats_request = 1; }
 #endif
     }
+    if (!abort) { wnd_flush(pc->c, &pc->c_wnd); wnd_flush(pc->r, &pc->r_wnd); }
     if (pc->c) { pcb_detach(pc->c); if (abort || tcp_close(pc->c) != ERR_OK) tcp_abort(pc->c); pc->c = NULL; }
     if (pc->r) { pcb_detach(pc->r); if (abort || tcp_close(pc->r) != ERR_OK) tcp_abort(pc->r); pc->r = NULL; }
-    if (pc->c_in) { pbuf_free(pc->c_in); pc->c_in = NULL; }
-    if (pc->r_in) { pbuf_free(pc->r_in); pc->r_in = NULL; }
+    q_free(&pc->c_in, &pc->c_tail, &pc->c_len);
+    q_free(&pc->r_in, &pc->r_tail, &pc->r_len);
+    wnd_extra -= pc->s_extra + (pc->r_wmax > TCP_WND ? pc->r_wmax - TCP_WND : 0);
+    pc->s_extra = 0; pc->r_wmax = TCP_WND;
     if (pc->big) { pc_free(pc->big); pc->big = NULL; }
     pc->state = S_DEAD;
 }
@@ -213,23 +315,45 @@ static void conn_reap(void) {
 /* Data pumps ----------------------------------------------------------------------------------- */
 
 static void c_consume(pconn_t *pc, u16_t n) {
-    pc->c_in = pbuf_free_header(pc->c_in, n);
-    tcp_recved(pc->c, n);
+    C_DROP(pc, n);
+    pc->c_wnd += n;
 }
 
 /* Consume from r_in; window credit for bytes not credited in advance. */
 static void r_consume(pconn_t *pc, u16_t n) {
     u16_t pre = pc->r_credit < n ? (u16_t)pc->r_credit : n;
     pc->r_credit -= pre;
-    pc->r_in = pbuf_free_header(pc->r_in, n);
-    if (n > pre && pc->r) tcp_recved(pc->r, (u16_t)(n - pre));
+    R_DROP(pc, n);
+    pc->r_wnd += (u32_t)(n - pre);
 }
 
 /* A step needs more bytes than are held: open the window for the held ones too. */
 static void r_credit_all(pconn_t *pc) {
-    if (!pc->r_in || !pc->r) return;
-    u16_t more = (u16_t)(pc->r_in->tot_len - pc->r_credit);
-    if (more) { tcp_recved(pc->r, more); pc->r_credit += more; }
+    if (!pc->r_len || !pc->r) return;
+    uint32_t more = pc->r_len - pc->r_credit;
+    if (more) { pc->r_wnd += more; pc->r_credit += more; }
+}
+
+/* End of a pump: the window credit of what was consumed, and the ACK of what was received (lwIP
+ * delays every other one), go out once for the whole batch of segments processed. */
+static void wnd_flush(struct tcp_pcb *pcb, uint32_t *w) {
+    if (!pcb) { *w = 0; return; }
+    while (*w) {
+        u16_t k = *w > 0xffff ? 0xffff : (u16_t)*w;
+        tcp_recved(pcb, k);
+        *w -= k;
+    }
+    if (pcb->flags & TF_ACK_DELAY) { tcp_set_flags(pcb, TF_ACK_NOW); tcp_output(pcb); }
+}
+
+/* In a crypto wait: the credit only when the peer is down to less than half of the window it may
+ * have (else the next ACK, lwIP's every-other-segment one or the pump's end, carries it): a window
+ * update of its own for every step was about half of the frames sent to the server. */
+static void wnd_flush_low(struct tcp_pcb *pcb, uint32_t *w) {
+    uint32_t max = pcb ? pcb->rcv_wnd_max : 0;
+    if (pcb && !(pcb->flags & TF_WND_SCALE) && max > 0xffff) max = 0xffff;
+    if (!pcb || !*w || pcb->rcv_ann_wnd >= max / 2) return;
+    wnd_flush(pcb, w);
 }
 
 static int write_out(struct tcp_pcb *pcb, const void *d, size_t n) {
@@ -252,20 +376,19 @@ static int forward_raw(pconn_t *pc, struct tcp_pcb *to, int up) {
          * only one for a chain built by pbuf_cat() (the rest of the data would be lost). */
         struct pbuf *rest = q->next;
         q->next = NULL; q->tot_len = q->len;
-        if (!write_out_ref(to, q, q->payload, n)) {
-            if (rest) pbuf_cat(q, rest);
-            return 0;
-        }
+        if (!write_out_ref(to, q, q->payload, n)) { q->next = rest; return 0; }
         pbuf_free(q);
         if (up) {
-            pc->c_in = rest;
-            tcp_recved(pc->c, n);
+            pc->c_in = rest; if (!rest) pc->c_tail = NULL;
+            C_DROP(pc, 0); pc->c_len -= n;
+            pc->c_wnd += n;
             pc->nup += n; bytes_up += n;
         } else {
             u16_t pre = pc->r_credit < n ? (u16_t)pc->r_credit : n;
             pc->r_credit -= pre;
-            pc->r_in = rest;
-            if (n > pre && pc->r) tcp_recved(pc->r, (u16_t)(n - pre));
+            pc->r_in = rest; if (!rest) pc->r_tail = NULL;
+            R_DROP(pc, 0); pc->r_len -= n;
+            pc->r_wnd += (u32_t)(n - pre);
             pc->ndown += n; bytes_down += n;
         }
         return 1;
@@ -294,20 +417,23 @@ static int chain_pieces(const struct pbuf *q, size_t n) {
     return n ? 0 : k;
 }
 
+static int pump_over(pconn_t *pc);
 static int pump_up(pconn_t *pc) {
     size_t ss = pc->proto ? snap_size(pc->proto) : 0;
     for (;;) {
+        if (pump_over(pc)) break;
         if (!pc->proto) {
-            if (!pc->c_in || !forward_raw(pc, pc->r, 1)) break;
+            if (!pc->c_len || !forward_raw(pc, pc->r, 1)) break;
             continue;
         }
         size_t room = room_of(pc->r), cap = room < ENC_BUF ? room : ENC_BUF;
+        if (tcp_sndbuf(pc->r) < 2 * TCP_MSS && !pc->r->unsent && pc->c_len >= TCP_MSS) pc->ep_sfull = 1;
         size_t m = pc->proto->tx_max(pc->sess, cap);
         if (m == PC_PASS) {
-            if (!pc->c_in || !forward_raw(pc, pc->r, 1)) break;
+            if (!pc->c_len || !forward_raw(pc, pc->r, 1)) break;
             continue;
         }
-        if (!m || !pc->c_in) {           /* Protocol bytes of its own (request header), if any. */
+        if (!m || !pc->c_len) {          /* Protocol bytes of its own (request header), if any. */
             if (!cap) break;
             pc_cpu_memcpy(snap, pc->sess, ss);
             size_t o = pc->proto->tx(pc->sess, NULL, 0, enc, cap);
@@ -315,8 +441,8 @@ static int pump_up(pconn_t *pc) {
             if (!write_out(pc->r, enc, o)) { pc_cpu_memcpy(pc->sess, snap, ss); n_paused++; break; }
             continue;
         }
-        u16_t take = (u16_t)(m < pc->c_in->tot_len ? m : pc->c_in->tot_len);
-        if (take > ENC_BUF) take = ENC_BUF;
+        size_t t0 = m < pc->c_len ? m : pc->c_len;
+        u16_t take = (u16_t)(t0 > ENC_BUF ? ENC_BUF : t0);
         int np = pc->proto->tx_sg && pc->proto->tx_sg(pc->sess) ? chain_pieces(pc->c_in, take) : 0;
         if (np) pc_aead_sg_begin(tmp, take, sg_pieces, np);    /* Read by the AEAD where it is. */
         else pbuf_copy_partial(pc->c_in, tmp, take, 0);
@@ -324,8 +450,8 @@ static int pump_up(pconn_t *pc) {
         /* Large chunks: encrypt into a dedicated pbuf and hand slices zero-copy to lwIP. */
         struct pbuf *tx = NULL;
         uint8_t *ebuf = enc;
-        if (take >= 256) {
-            size_t need_out = take + 512;
+        if (take >= 256) {     /* (Room for a first step's protocol header: up to ~350 + obfs 384.) */
+            size_t need_out = take + 1024;
             if (need_out > cap) need_out = cap;
             tx = pbuf_alloc(PBUF_RAW, (u16_t)(need_out + 2), PBUF_RAM);
             if (tx && tx->next == NULL) ebuf = (uint8_t *)tx->payload + 2;
@@ -340,7 +466,7 @@ static int pump_up(pconn_t *pc) {
         pc->nup += take; bytes_up += take;
     }
     tcp_output(pc->r);
-    if (!pc->c_in && pc->c_eof && !pc->fin_r) {
+    if (!pc->c_len && pc->c_eof && !pc->fin_r) {
         if (pc->proto && pc->proto->tx_close) {          /* Trailer (end-of-stream chunk). */
             size_t room = room_of(pc->r);
             if (room < 64) return 0;
@@ -378,6 +504,7 @@ static int decode_step(pconn_t *pc, uint8_t *buf, size_t take, size_t room, int 
 
 static int pump_down(pconn_t *pc) {
     for (;;) {
+        if (pump_over(pc)) break;
         if (pc->big) {                         /* A large step: gathered in a buffer of its own. */
             if (pc->big_len) {                 /* Its plaintext, still to send. */
                 size_t room = room_of(pc->c), n = pc->big_len - pc->big_off;
@@ -389,8 +516,9 @@ static int pump_down(pconn_t *pc) {
             }
             size_t need = pc->proto->rx_need(pc->sess);
             if (pc->big_have < need) {
-                if (!pc->r_in) break;
-                u16_t n = (u16_t)(need - pc->big_have < pc->r_in->tot_len ? need - pc->big_have : pc->r_in->tot_len);
+                if (!pc->r_len) break;
+                uint32_t n32 = need - pc->big_have < pc->r_len ? (uint32_t)(need - pc->big_have) : pc->r_len;
+                u16_t n = (u16_t)(n32 > 0xffff ? 0xffff : n32);
                 pbuf_copy_partial(pc->r_in, pc->big + pc->big_have, n, 0);
                 pc->big_have += n;
                 r_consume(pc, n);
@@ -402,7 +530,7 @@ static int pump_down(pconn_t *pc) {
             if (pc->big_off == pc->big_len) { pc_free(pc->big); pc->big = NULL; }
             continue;
         }
-        if (!pc->r_in) break;
+        if (!pc->r_len) break;
         size_t need = pc->proto ? pc->proto->rx_need(pc->sess) : PC_PASS;
         if (need == PC_PASS) {
             if (!forward_raw(pc, pc->c, 0)) break;
@@ -414,7 +542,7 @@ static int pump_down(pconn_t *pc) {
             pc->big_have = pc->big_off = pc->big_len = 0;
             continue;
         }
-        size_t avail = pc->r_in->tot_len, room = room_of(pc->c), take;
+        size_t avail = pc->r_len, room = room_of(pc->c), take;
         if (need) {
             if (avail < need) { r_credit_all(pc); break; }
             if (room < need) break;           /* Plaintext <= step: wait for queue space. */
@@ -442,7 +570,7 @@ static int pump_down(pconn_t *pc) {
         if (!r) break;
     }
     tcp_output(pc->c);
-    if (!pc->r_in && !pc->big && pc->r_eof && !pc->fin_c) { tcp_shutdown(pc->c, 0, 1); pc->fin_c = 1; }
+    if (!pc->r_len && !pc->big && pc->r_eof && !pc->fin_c) { tcp_shutdown(pc->c, 0, 1); pc->fin_c = 1; }
     return 0;
 }
 
@@ -450,26 +578,80 @@ static int pump_down(pconn_t *pc) {
  * output of the direction being pumped (pumps run outside lwIP's input processing, except from
  * remote_connected(): tcp_output() then skips the pcb being processed). */
 static struct tcp_pcb *busy_out;
-static void aead_busy(void) { if (busy_out && busy_out->unsent) tcp_output(busy_out); }
+static void pend(pconn_t *pc);
+int ethdma_stage(int budget, int (*ok)(struct tcp_pcb *pcb));
+__attribute__((weak)) int ethdma_stage(int budget, int (*ok)(struct tcp_pcb *pcb)) {
+    (void)budget; (void)ok; return -1;
+}
+
+/* Pumps from proxy_poll() (not from lwIP callbacks or timers: lwIP is then between its own
+ * operations) let lwIP process received segments in their crypto waits, those that cannot change
+ * what the pump relies on: plain ACK / data segments (no SYN, FIN, RST: no pcb freed, no err
+ * callback) of relaying connections, in states where an ACK does not close the pcb. Their
+ * callbacks only queue data, adjust windows and pend connections. */
+static int hook_input;
+static err_t remote_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
+static err_t client_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
+static int hook_ok(struct tcp_pcb *pcb) {
+    if (pcb->state != ESTABLISHED && pcb->state != FIN_WAIT_1 && pcb->state != FIN_WAIT_2 &&
+        pcb->state != CLOSE_WAIT) return 0;
+    if (pcb->recv != remote_recv && pcb->recv != client_recv) return 0;
+    pconn_t *pc = pcb->callback_arg;
+    return pc && pc->state == S_RELAY && !pc->kill;
+}
+
+static pconn_t *busy_pc;
+static uint32_t busy_out_cycles;        /* (Statistics: output in crypto waits.) */
+static int aead_busy(int first) {
+    if (first && busy_pc) {             /* The window the previous steps freed: the peers can send */
+        wnd_flush_low(busy_pc->r, &busy_pc->r_wnd); /* more while this step is decoded / encoded. */
+        wnd_flush_low(busy_pc->c, &busy_pc->c_wnd);
+    }
+    if (first && busy_out && busy_out->unsent) {
+        uint32_t t0 = (uint32_t)i9_cycles();
+        tcp_output(busy_out);
+        busy_out_cycles += (uint32_t)i9_cycles() - t0;
+        return 1;
+    }
+    int in = hook_input;                /* (Not again from within.) */
+    hook_input = 0;
+    int r = ethdma_stage(4, in ? hook_ok : NULL);
+    hook_input = in;
+    return r >= 0;
+}
+
+/* A pump's time limit (input processed in its crypto waits can keep it going): the rest goes to
+ * the next pass of the main loop. */
+#define PUMP_CYCLES (CONFIG_CLOCK_FREQUENCY / 1000)
+static uint32_t pump_t0;
+static int pump_over(pconn_t *pc) {
+    if ((uint32_t)i9_cycles() - pump_t0 < PUMP_CYCLES) return 0;
+    pend(pc);
+    return 1;
+}
 
 static int pump(pconn_t *pc) {
     if (pc->state != S_RELAY || pc->kill) return 0;
     pc->last = i9_now_ms();
+    pump_t0 = (uint32_t)i9_cycles();
+    busy_pc = pc;
     int rc = 0;
     busy_out = pc->r;
     if (pump_up(pc) < 0) rc = -1;
     else {
         busy_out = pc->c;
         if (pump_down(pc) < 0) rc = -1;
-        else if (pc->proto && pc->c_in) {                  /* A reply may have unblocked it. */
+        else if (pc->proto && pc->c_len) {                 /* A reply may have unblocked it. */
             busy_out = pc->r;
             if (pump_up(pc) < 0) rc = -1;
         }
     }
-    busy_out = NULL;
+    busy_out = NULL; busy_pc = NULL;
+    wnd_flush(pc->c, &pc->c_wnd);
+    wnd_flush(pc->r, &pc->r_wnd);
     if (rc < 0) { n_codec++; return -1; }
     if (pc->fin_r && pc->fin_c) conn_kill(pc, 0);              /* Both directions done. */
-    if (i9_rx_pressure()) { pc->c_in = compact(pc->c_in); pc->r_in = compact(pc->r_in); }
+    if (i9_rx_pressure()) { compact(&pc->c_in, &pc->c_tail); compact(&pc->r_in, &pc->r_tail); }
     return 0;
 }
 
@@ -483,11 +665,78 @@ static void pend(pconn_t *pc) {
     if (!pc->pend) { pc->pend = 1; pc->pend_next = pend_head; pend_head = pc; }
 }
 static void pend_flush(void) {
-    while (pend_head) {
-        pconn_t *pc = pend_head;
-        pend_head = pc->pend_next;
+    pconn_t *list = pend_head;          /* (Those pended meanwhile: next pass.) */
+    pend_head = NULL;
+    hook_input = 1;
+    while (list) {
+        pconn_t *pc = list;
+        list = pc->pend_next;
         pc->pend = 0;
         if (pc->state != S_DEAD && pump(pc) < 0) conn_kill(pc, 1);
+    }
+    hook_input = 0;
+}
+
+/* Large segments for a connection with the full Ethernet MSS (the driver cuts them at TCP_MSS);
+ * cwnd in units of the new MSS (else smaller than one segment: nothing could be sent). */
+static void gso_enable(struct tcp_pcb *pcb, int set_cwnd) {
+#ifdef GSO_MSS
+    if (pcb->mss != TCP_MSS || ip4_addr_isloopback(ip_2_ip4(&pcb->remote_ip))) return;
+    pcb->mss = GSO_MSS;
+    if (set_cwnd) pcb->cwnd = (tcpwnd_size_t)LWIP_MIN(4U * GSO_MSS, LWIP_MAX(2U * GSO_MSS, 4380U));
+#else
+    (void)pcb; (void)set_cwnd;
+#endif
+}
+
+/* Window / send buffer tuning of the remote side (the long-RTT one): a fixed 64 KB window or
+ * 93 KB send buffer caps a transfer at that much per RTT (10 Mbit/s at 50 ms). Every RTT (measured
+ * on the handshake), when most of the receive window came in while little of it was left waiting
+ * for the client side, the window (not the proxy, not the client) limits the transfer: it doubles;
+ * likewise the send buffer when most of it was acknowledged in the RTT while the client had more
+ * to send. Bounded per connection (WND_MAX) and in total (WND_BUDGET), only while the heap has
+ * room; back to the defaults after WND_IDLE_MS idle. */
+static uint32_t grow_by(uint32_t cur) {
+    uint32_t g = cur;
+    if (cur + g > WND_MAX) g = WND_MAX > cur ? WND_MAX - cur : 0;
+    if (wnd_extra + g > WND_BUDGET) g = WND_BUDGET > wnd_extra ? WND_BUDGET - wnd_extra : 0;
+    if (heap_free() < ADMIT_RESERVE + 2 * (size_t)g) g = 0;
+    return g & ~0xfffu;
+}
+
+static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog) {
+    if (pc->state != S_RELAY || !pc->r) return;
+    pc->ep_in += in; pc->ep_acked += acked;
+    uint32_t now = (uint32_t)i9_cycles();
+    if (now - pc->ep_t0 < pc->rtt) return;
+    /* (backlog: what waited on our side before the data just received: a GRO run is ~46 KB.) */
+    if (pc->ep_in >= pc->r_wmax / 2 && backlog <= pc->r_wmax / 4 && (pc->r->flags & TF_WND_SCALE)) {
+        uint32_t g = grow_by(pc->r_wmax);
+        if (g) {
+            pc->r_wmax += g; pc->r->rcv_wnd_max += g;
+            pc->r_wnd += g;                              /* Opened at the end of the pump. */
+            wnd_extra += g; n_wnd_grow++;
+        }
+    }
+    uint32_t sbuf = TCP_SND_BUF + pc->s_extra;
+    if ((pc->ep_acked >= sbuf / 2 || pc->ep_sfull) && pc->c_len >= TCP_MSS) {
+        uint32_t g = grow_by(sbuf);
+        if (g) { pc->s_extra += g; pc->r->snd_buf += g; wnd_extra += g; n_sbuf_grow++; }
+    }
+    pc->ep_in = pc->ep_acked = 0; pc->ep_sfull = 0; pc->ep_t0 = now;
+}
+
+/* Idle: the grown window / send buffer go back to the budget. */
+static void wnd_idle(pconn_t *pc) {
+    struct tcp_pcb *r = pc->r;
+    if (r && pc->r_wmax > TCP_WND) {
+        wnd_extra -= pc->r_wmax - TCP_WND;
+        pc->r_wmax = TCP_WND; r->rcv_wnd_max = TCP_WND;
+        if (r->rcv_wnd > TCP_WND) r->rcv_wnd = TCP_WND;
+    }
+    if (r && pc->s_extra && !r->unsent && !r->unacked && r->snd_buf >= pc->s_extra) {
+        r->snd_buf -= pc->s_extra;
+        wnd_extra -= pc->s_extra; pc->s_extra = 0;
     }
 }
 
@@ -498,15 +747,20 @@ static err_t remote_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     (void)err;
     if (!pc || pc->kill) { if (p) { tcp_recved(pcb, p->tot_len); pbuf_free(p); } return ERR_OK; }
     if (!p) pc->r_eof = 1;
-    else if (pc->r_in) pbuf_cat(pc->r_in, p); else pc->r_in = p;
+    else {
+        uint32_t n = p->tot_len, backlog = pc->r_len;
+        R_ADD(pc, p);
+        wnd_tune(pc, n, 0, backlog);
+    }
     pend(pc);
     return ERR_OK;
 }
 
 static err_t sent_cb(void *arg, struct tcp_pcb *pcb, u16_t len) {
     pconn_t *pc = arg;
-    (void)pcb; (void)len;
-    if (pc) pend(pc);
+    if (!pc) return ERR_OK;
+    if (pcb == pc->r) wnd_tune(pc, 0, len, pc->r_len);
+    pend(pc);
     return ERR_OK;
 }
 
@@ -518,6 +772,7 @@ static void remote_err(void *arg, err_t err) {
     if (pc->state == S_CONNECT) {
         n_failed++;
         printf("proxy: connect %s:%u failed (%d)\n", ip4addr_ntoa(&pc->odst), pc->oport, err);
+        if (pc->target >= 0) probe_kick();         /* (Its server: a url-test / fallback may switch.) */
     }
     conn_kill(pc, 1);
 }
@@ -527,6 +782,11 @@ static err_t remote_connected(void *arg, struct tcp_pcb *pcb, err_t err) {
     (void)pcb;
     if (!pc || pc->kill) return ERR_OK;
     if (err != ERR_OK) { conn_kill(pc, 1); return ERR_OK; }
+    gso_enable(pcb, 1);                  /* (lwIP set cwnd from the MSS before this callback.) */
+    uint32_t now = (uint32_t)i9_cycles();
+    pc->rtt = now - pc->ep_t0 > RTT_MIN ? now - pc->ep_t0 : RTT_MIN;    /* (ep_t0: SYN sent.) */
+    pc->ep_t0 = now;
+    pc->r_wmax = TCP_WND;
     pc->state = S_RELAY;
     if (pump(pc) < 0) conn_kill(pc, 1);
     return ERR_OK;
@@ -539,14 +799,19 @@ static void start_remote(pconn_t *pc) {
      * proxy is then still given the address: the client may have meant another name). */
     const char *name = pc->host[0] ? pc->host : i9_dns_name(pc->odst.addr);
     pc_config_t *cfg = pc->gen->cfg;
-    pc_match_t mt = {name, lwip_ntohl(pc->odst.addr), pc->c ? lwip_ntohl(ip_2_ip4(&pc->c->remote_ip)->addr) : 0,
-                     pc->oport, 0};
-    pc->target = (int8_t)pc_route(cfg, &mt, NULL);
+    int chained = 0;
+    if (pc->via) pc->target = (int8_t)pc_target_outbound(cfg, pc->via - 1);
+    else {
+        pc_match_t mt = {name, lwip_ntohl(pc->odst.addr), pc->c ? lwip_ntohl(ip_2_ip4(&pc->c->remote_ip)->addr) : 0,
+                         pc->oport, 0};
+        pc->target = (int8_t)pc_route(cfg, &mt, NULL);
+    }
     if (pc->target == PC_TARGET_REJECT) { n_rejected++; conn_kill(pc, 1); return; }
     if (pc->target >= 0) {
         pc_outbound_t *ob = &cfg->outbounds[pc->target];
         pc_target_t dst;
-        if (!pc->gen->ob_ok[pc->target]) { n_failed++; printf("proxy: outbound %s unresolved\n", ob->name); conn_kill(pc, 1); return; }
+        chained = ob->dialer && !pc->via;          /* (A hop's outbound is never chained: pc_config.) */
+        if (!chained && !pc->gen->ob_ok[pc->target]) { n_failed++; printf("proxy: outbound %s unresolved\n", ob->name); conn_kill(pc, 1); return; }
         memset(&dst, 0, sizeof(dst));
         if (pc->host[0]) { dst.atyp = PC_ATYP_DOMAIN; dst.alen = (uint8_t)strlen(pc->host); memcpy(dst.addr, pc->host, dst.alen); }
         else { dst.atyp = PC_ATYP_IPV4; dst.alen = 4; memcpy(dst.addr, &pc->odst.addr, 4); }
@@ -563,8 +828,8 @@ static void start_remote(pconn_t *pc) {
             }
             conn_kill(pc, 1); return;
         }
-        to = pc->gen->ob_ip[pc->target];
-        port = ob->port;
+        if (chained) { IP_ADDR4(&to, 127, 0, 0, 1); port = CHAIN_PORT; }
+        else { to = pc->gen->ob_ip[pc->target]; port = ob->port; }
     } else {
         ip_addr_copy_from_ip4(to, pc->odst);
         port = pc->oport;
@@ -577,8 +842,15 @@ static void start_remote(pconn_t *pc) {
     tcp_err(pc->r, remote_err);
     tcp_nagle_disable(pc->r);
     pc->state = S_CONNECT;
+    pc->ep_t0 = (uint32_t)i9_cycles();
     err_t ce = tcp_connect(pc->r, &to, port, remote_connected);
-    if (ce != ERR_OK) { n_failed++; printf("proxy: tcp_connect error %d\n", ce); conn_kill(pc, 1); }
+    if (ce != ERR_OK) { n_failed++; printf("proxy: tcp_connect error %d\n", ce); conn_kill(pc, 1); return; }
+    if (chained) {                       /* The hop accepted on the loopback finds it by this port. */
+        int i = 0;
+        while (i < CHAIN_PENDING && chain_wait[i].pc) i++;
+        if (i == CHAIN_PENDING) { n_failed++; conn_kill(pc, 1); return; }
+        chain_wait[i].port = pc->r->local_port; chain_wait[i].pc = pc;
+    }
 }
 
 /* Client side ---------------------------------------------------------------------------------- */
@@ -586,7 +858,7 @@ static void start_remote(pconn_t *pc) {
 static void try_sniff(pconn_t *pc, int deadline_passed) {
     static uint8_t sb[SNIFF_MAX];
     int r = 0;
-    if (pc->c_in) {
+    if (pc->c_len) {
         u16_t n = pbuf_copy_partial(pc->c_in, sb, SNIFF_MAX, 0);
         r = pc_sniff_host(sb, n, pc->host, sizeof(pc->host));
         if (r == -1 && n < SNIFF_MAX && !deadline_passed && !pc->c_eof) return;
@@ -600,7 +872,7 @@ static err_t client_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     (void)err;
     if (!pc || pc->kill) { if (p) { tcp_recved(pcb, p->tot_len); pbuf_free(p); } return ERR_OK; }
     if (!p) pc->c_eof = 1;
-    else if (pc->c_in) pbuf_cat(pc->c_in, p); else pc->c_in = p;
+    else C_ADD(pc, p);
     if (pc->state == S_SNIFF) try_sniff(pc, 0);
     else pend(pc);
     return ERR_OK;
@@ -639,18 +911,20 @@ static err_t client_accept(void *arg, struct tcp_pcb *npcb, err_t err) {
     if (!pc) { n_failed++; tcp_abort(npcb); return ERR_ABRT; }
     memset(pc, 0, sizeof(*pc));
     pc->c = npcb;
+    pc->r_wmax = TCP_WND;
+    gso_enable(npcb, 0);                 /* (lwIP sets cwnd from the MSS after this callback.) */
     ip4_addr_copy(pc->odst, *ip_2_ip4(&npcb->local_ip));    /* Original destination. */
     pc->oport = npcb->local_port;
     pc->state = S_SNIFF;
     pc->deadline = i9_now_ms() + SNIFF_MS;
     pc->last = i9_now_ms();
+#ifdef I9_PROFILE
+    if (!n_active) i9_prof_mark();
+#endif
     pc->t0 = (uint32_t)i9_cycles();
     pc->gen = cfg_current();
     cfg_hold(pc->gen);
     pc->next = conns; conns = pc;
-#ifdef I9_PROFILE
-    if (!n_active) i9_prof_mark();
-#endif
     n_active++; n_total++;
     if (n_active > peak_active) peak_active = n_active;
     tcp_arg(npcb, pc);
@@ -658,6 +932,42 @@ static err_t client_accept(void *arg, struct tcp_pcb *npcb, err_t err) {
     tcp_sent(npcb, sent_cb);
     tcp_err(npcb, client_err);
     tcp_nagle_disable(npcb);
+    return ERR_OK;
+}
+
+/* A chain hop: the connection of a chained outbound, relayed through its dialer-proxy target to
+ * the chained proxy's server. (Configuration generation of the connection it carries.) */
+static err_t chain_accept(void *arg, struct tcp_pcb *npcb, err_t err) {
+    (void)arg;
+    if (err != ERR_OK || !npcb) return ERR_VAL;
+    pconn_t *in = NULL;
+    for (int i = 0; i < CHAIN_PENDING; i++)
+        if (chain_wait[i].pc && chain_wait[i].port == npcb->remote_port) { in = chain_wait[i].pc; chain_wait[i].pc = NULL; break; }
+    pconn_t *pc = in && !in->kill && in->target >= 0 ? pc_alloc(sizeof(*pc)) : NULL;
+    if (!pc) { n_failed++; tcp_abort(npcb); return ERR_ABRT; }
+    const pc_outbound_t *ob = &in->gen->cfg->outbounds[in->target];
+    memset(pc, 0, sizeof(*pc));
+    pc->c = npcb;
+    pc->r_wmax = TCP_WND;
+    pc->via = ob->dialer;
+    if (!ip4addr_aton(ob->server, &pc->odst)) {                    /* (A name: resolved by the proxy.) */
+        strncpy(pc->host, ob->server, sizeof(pc->host) - 1);
+        ip4_addr_set_zero(&pc->odst);
+    }
+    pc->oport = ob->port;
+    pc->state = S_SNIFF;
+    pc->last = i9_now_ms();
+    pc->t0 = (uint32_t)i9_cycles();
+    pc->gen = in->gen;
+    cfg_hold(pc->gen);
+    pc->next = conns; conns = pc;
+    n_active++; n_total++; n_chained++;
+    tcp_arg(npcb, pc);
+    tcp_recv(npcb, client_recv);
+    tcp_sent(npcb, sent_cb);
+    tcp_err(npcb, client_err);
+    tcp_nagle_disable(npcb);
+    start_remote(pc);
     return ERR_OK;
 }
 
@@ -673,6 +983,11 @@ int proxy_start(struct netif *lan, struct netif *wan) {
     tcp_accept(l, client_accept);
     pc_aead_busy_hook = aead_busy;
     catchall = (struct tcp_pcb_listen *)l;
+    struct tcp_pcb *cl = tcp_new();
+    ip_addr_t lo;
+    IP_ADDR4(&lo, 127, 0, 0, 1);
+    if (!cl || tcp_bind(cl, &lo, CHAIN_PORT) != ERR_OK || !(cl = tcp_listen_with_backlog(cl, 16))) return -1;
+    tcp_accept(cl, chain_accept);
     if (udp_proxy_start(lan, wan) < 0) printf("proxy: no UDP\n");
     return 0;
 }
@@ -714,14 +1029,17 @@ int proxy_close_one(const char *id) {
 
 void proxy_poll(void) {
     static uint32_t last_resolve, last_period;
+    netif_poll_all();                   /* Segments on the loopback (chain hops). */
     /* First the connections with events of this pass: their pumps set pc->last, so `now` is read
      * after them (else pc->last could be later than now: an unsigned "idle for ages"). */
     pend_flush();
     uint32_t now = i9_now_ms();
-    if (netif_is_up(wan_if) && !ip4_addr_isany_val(*netif_ip4_addr(wan_if)) && now - last_resolve > 5000) {
+    int wan_ready = netif_is_up(wan_if) && !ip4_addr_isany_val(*netif_ip4_addr(wan_if));
+    if (wan_ready && now - last_resolve > 5000) {
         last_resolve = now;
         cfg_resolve_servers();
     }
+    probe_poll(wan_ready);
     /* Every loop: tear down flagged connections. Every PERIOD_MS: deadlines, idle timeouts and a
      * retry of connections paused with data pending (no event of their own may come). */
     udp_proxy_poll();
@@ -734,7 +1052,9 @@ void proxy_poll(void) {
         if (!periodic) continue;
         if (pc->state == S_SNIFF && (int32_t)(now - pc->deadline) >= 0) try_sniff(pc, 1);
         else if (pc->state == S_RELAY && (int32_t)(now - pc->last) > IDLE_MS) { n_idle++; conn_kill(pc, 1); }
-        else if (pc->state == S_RELAY && (pc->c_in || pc->r_in || pc->big || (pc->c_eof && !pc->fin_r))
+        else if (pc->state == S_RELAY && (pc->r_wmax > TCP_WND || pc->s_extra) &&
+                 (int32_t)(now - pc->last) > WND_IDLE_MS) wnd_idle(pc);
+        else if (pc->state == S_RELAY && (pc->c_len || pc->r_len || pc->big || (pc->c_eof && !pc->fin_r))
                  && pump(pc) < 0) conn_kill(pc, 1);
         if (pc->kill) conn_kill_now(pc);
     }
@@ -748,10 +1068,39 @@ void proxy_stats(void) {
         (unsigned long)n_rejected, (unsigned long)n_evicted, (unsigned long)n_failed,
         (unsigned long)n_paused, (unsigned long)(bytes_up >> 10), (unsigned long)(bytes_down >> 10),
         (unsigned long)(heap_free() >> 10));
+    { extern uint32_t ethdma_stage_cycles __attribute__((weak));
+      extern uint32_t ethdma_vain_empty __attribute__((weak)), ethdma_vain_held __attribute__((weak));
+      printf("proxy crypto: %lu engine waits, %lu kcycles, %lu kcycles of them taking frames, "
+             "%lu sending, polling in vain %lu (nothing received) + %lu (input held back)\n",
+          (unsigned long)pc_aead_waits, (unsigned long)(pc_aead_wait_cycles / 1000),
+          (unsigned long)(&ethdma_stage_cycles ? ethdma_stage_cycles / 1000 : 0),
+          (unsigned long)(busy_out_cycles / 1000),
+          (unsigned long)(&ethdma_vain_empty ? ethdma_vain_empty / 1000 : 0),
+          (unsigned long)(&ethdma_vain_held ? ethdma_vain_held / 1000 : 0)); }
+#ifdef CSR_AEAD_ST_BUSY_ADDR
+    printf("aead engine: busy %lu kcycles; word loop waiting for input %lu, keystream %lu, output %lu; "
+           "Poly1305 %lu; draining %lu\n",
+        (unsigned long)(aead_st_busy_read() / 1000), (unsigned long)(aead_st_in_read() / 1000),
+        (unsigned long)(aead_st_ks_read() / 1000), (unsigned long)(aead_st_out_read() / 1000),
+        (unsigned long)(aead_st_mac_read() / 1000), (unsigned long)(aead_st_drain_read() / 1000));
+#endif
+    printf("proxy windows: %lu receive window and %lu send buffer increases, %lu KB above the defaults now\n",
+        (unsigned long)n_wnd_grow, (unsigned long)n_sbuf_grow, (unsigned long)(wnd_extra >> 10));
     printf("proxy ends: client rst %lu abort %lu other %lu, remote rst %lu abort %lu other %lu, codec %lu, idle %lu\n",
         (unsigned long)n_err_c[0], (unsigned long)n_err_c[1], (unsigned long)n_err_c[2],
         (unsigned long)n_err_r[0], (unsigned long)n_err_r[1], (unsigned long)n_err_r[2],
         (unsigned long)n_codec, (unsigned long)n_idle);
+#if LWIP_TCP_SACK_RECOVERY
+    printf("tcp losses: %lu fast retransmits, %lu SACK holes resent, %lu retransmission time-outs, "
+        "%lu put off (segment held by the driver), %lu resent pieces lost again; received %lu segments "
+        "out of order, %lu duplicates, %lu outside the window; out-of-order queue: %lu segments queued at "
+        "its end directly, %lu walks, %lu steps\n",
+        (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
+        (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost, (unsigned long)tcp_stat_rx_ooo,
+        (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_rx_oow, (unsigned long)tcp_stat_oo_fast,
+        (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps);
+#endif
     udp_proxy_stats();
     tcp_nat_stats();
+    probe_stats();
 }

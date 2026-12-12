@@ -53,6 +53,8 @@ typedef struct {
     char              server[64];
     uint16_t          port;
     uint8_t           udp;         /* "udp: true": relay UDP through it (when the protocol can). */
+    int16_t           dialer;      /* "dialer-proxy": its connections go through this target (outbound
+                                      or group) + 1 to the server; 0: directly. TCP only. */
     void             *cfg;         /* Protocol specific, built by proto->configure(). */
 } pc_outbound_t;
 

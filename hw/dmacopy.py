@@ -42,26 +42,25 @@ class DMACopyCore(LiteXModule):
 
         soff   = Signal(2)
         doff   = Signal(2)
-        src_w  = Signal(30)
         dst_w  = Signal(30)
-        nread  = Signal(15)                        # Source words to read.
         nwrite = Signal(15)                        # Destination words to write.
 
-        # Reads: line bursts.
-        rd_issued = Signal(15)
+        # Reads: line bursts. Next address and words left kept in flops (advanced per burst) rather
+        # than derived from a count (adders out of the command path: timing).
         reading   = Signal()
         rd_addr   = Signal(30)
         rd_line   = Signal(5)
         rd_left   = Signal(15)
         self.comb += [
-            rd_addr.eq(src_w + rd_issued),
             rd_line.eq(BURST - rd_addr[0:4]),
-            rd_left.eq(nread - rd_issued),
-            reader.cmd.valid.eq(reading & (rd_issued < nread)),
+            reader.cmd.valid.eq(reading & (rd_left != 0)),
             reader.cmd.addr.eq(rd_addr),
             reader.cmd.n.eq(Mux(rd_left < rd_line, rd_left, rd_line)),
         ]
-        self.sync += If(reader.cmd.valid & reader.cmd.ready, rd_issued.eq(rd_issued + reader.cmd.n))
+        self.sync += If(reader.cmd.valid & reader.cmd.ready,
+            rd_addr.eq(rd_addr + reader.cmd.n),
+            rd_left.eq(rd_left - reader.cmd.n),
+        )
 
         # Writes: a whole line once queued, the rest at the end.
         w_pushed = Signal(15)
@@ -128,11 +127,10 @@ class DMACopyCore(LiteXModule):
             If(self.start,
                 NextValue(soff, self.src[0:2]),
                 NextValue(doff, self.dst[0:2]),
-                NextValue(src_w, self.src[2:]),
                 NextValue(dst_w, self.dst[2:]),
-                NextValue(nread,  (self.src[0:2] + self.length + 3) >> 2),
                 NextValue(nwrite, (self.dst[0:2] + self.length + 3) >> 2),
-                NextValue(rd_issued, 0),
+                NextValue(rd_addr, self.src[2:]),
+                NextValue(rd_left, (self.src[0:2] + self.length + 3) >> 2),
                 NextValue(w_pushed, 0),
                 NextValue(w_issued, 0),
                 NextValue(left, self.length),

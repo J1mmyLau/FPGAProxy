@@ -13,6 +13,11 @@
  *   response = salt | seal(type 1, timestamp64, request salt, len16) | seal(payload) | chunks
  *   The client checks the response type, timestamp (+-30 s) and that it echoes our salt.
  *
+ * simple-obfs, http mode (plugin: obfs, plugin-opts: {mode: http, host: H[, path: /P]}): the first
+ *   output is preceded by "GET /P HTTP/1.1" with Host H, Upgrade: websocket and the Content-Length
+ *   of the Shadowsocks bytes that follow; the server's reply starts with an HTTP header (101
+ *   Switching Protocols), skipped up to its empty line. Then the plain Shadowsocks stream.
+ *
  * UDP (one packet per datagram):
  *   AEAD: salt | seal(subkey(salt), nonce 0, address | payload)
  *   2022 AES: AES-ECB(PSK, session id64 | packet id64) | seal(subkey(PSK | session id),
@@ -39,16 +44,23 @@ typedef struct {
     uint8_t key[32];
     uint8_t key_len;
     uint8_t v2022, xchacha;
+    uint8_t obfs;                        /* simple-obfs http. */
+    uint16_t obfs_port;                  /* (The server's, in the Host header unless 80.) */
+    char    obfs_host[64], obfs_path[64];
     pc_aes_t hdr_aes;                    /* 2022 AES UDP: separate header cipher (key = PSK). */
 } ss_cfg_t;
 
-enum { RX_SALT, RX_HDR22, RX_LEN, RX_PAYLOAD };
+enum { RX_SALT, RX_HDR22, RX_LEN, RX_PAYLOAD, RX_OBFS };
+
+#define OBFS_HDR_MAX  384                /* Request header room (host, path <= 63 bytes each). */
+#define OBFS_RX_MAX   4096               /* Longest reply header accepted. */
 
 typedef struct {
     /* What an rx() / tx() step changes (snap_size: saved before a step, restored when its output
      * could not be queued). */
     uint8_t  tx_started, rx_state;
-    uint16_t hdr_len;
+    uint8_t  obfs_tx, obfs_crlf;         /* Request header still to send; reply header: "\r\n\r\n" seen so far. */
+    uint16_t hdr_len, obfs_rx_n;
     uint32_t rx_plen;
     uint8_t  tx_nonce[12], rx_nonce[12];
     /* Set once, or re-derived identically when a step is replayed (subkeys from the salts). */
@@ -97,6 +109,10 @@ static int ss_configure(pc_outbound_t *ob, const char *key, const char *val, con
         c->alg = pc_aead_find(alg, pc_prefer_hw);
         if (!c->alg) { *msg = "unsupported cipher (chacha20-ietf-poly1305, aes-128-gcm, aes-256-gcm, 2022-blake3-*)"; return -1; }
         if (!c->password[0]) { *msg = "missing password"; return -1; }
+        if (c->obfs == 2) { *msg = "obfs: plugin-opts mode: http is required"; return -1; }
+        if (c->obfs && !c->obfs_host[0]) strcpy(c->obfs_host, "www.bing.com");
+        if (c->obfs && !c->obfs_path[0]) strcpy(c->obfs_path, "/");
+        c->obfs_port = ob->port;
         c->key_len = c->alg->key_len;
         if (c->v2022) {
             if (strchr(c->password, ':')) { *msg = "ss 2022 multi-user (iPSK:uPSK) is not supported"; return -1; }
@@ -112,7 +128,26 @@ static int ss_configure(pc_outbound_t *ob, const char *key, const char *val, con
     }
     if (!strcmp(key, "cipher"))   { strncpy(c->cipher, val, sizeof(c->cipher) - 1); return 0; }
     if (!strcmp(key, "password")) { strncpy(c->password, val, sizeof(c->password) - 1); return 0; }
-    if (!strcmp(key, "plugin") && val[0]) { *msg = "ss plugins (obfs, v2ray-plugin...) are not supported"; return -1; }
+    if (!strcmp(key, "plugin") && val[0]) {
+        if (strcmp(val, "obfs") && strcmp(val, "obfs-local") && strcmp(val, "simple-obfs")) {
+            *msg = "ss plugins: only obfs (simple-obfs, mode http) is supported"; return -1;
+        }
+        if (!c->obfs) c->obfs = 2;                  /* (Mode not given yet.) */
+        return 0;
+    }
+    /* plugin-opts (flattened), or the Surge style obfs: http / obfs-host. */
+    if (!strcmp(key, "mode") || !strcmp(key, "obfs")) {
+        if (strcmp(val, "http")) { *msg = "obfs: only mode http is supported"; return -1; }
+        c->obfs = 1; return 0;
+    }
+    if (!strcmp(key, "host") || !strcmp(key, "obfs-host")) {
+        if (strlen(val) >= sizeof(c->obfs_host)) { *msg = "obfs host too long"; return -1; }
+        strcpy(c->obfs_host, val); return 0;
+    }
+    if (!strcmp(key, "path") || !strcmp(key, "obfs-uri")) {
+        if (strlen(val) >= sizeof(c->obfs_path) || val[0] != '/') { *msg = "obfs path: /... (< 64 bytes)"; return -1; }
+        strcpy(c->obfs_path, val); return 0;
+    }
     return 0;  /* Ignore keys that do not change the TCP stream (udp, udp-over-tcp...). */
 }
 
@@ -126,13 +161,36 @@ static int ss_init(void *s_, const pc_outbound_t *ob, const pc_target_t *dst) {
     if (s->cfg->v2022 && (s->server || !pc_time())) return -1;   /* Needs the clock (NTP). */
     s->hdr_len = dst ? (uint16_t)pc_target_encode(dst, s->hdr) : 0;
     s->rx_state = RX_SALT;
+    if (s->cfg->obfs && !s->server) { s->obfs_tx = 1; s->rx_state = RX_OBFS; }
     return 0;
+}
+
+/* simple-obfs http request header for `body` bytes (out: OBFS_HDR_MAX). */
+static size_t obfs_header(const ss_cfg_t *c, size_t body, char *out) {
+    uint8_t r[18];
+    char key[25], *o = out;
+    pc_random(r, sizeof(r));
+    pc_base64_encode(r, 16, key);
+    #define PUT(str) do { const char *q_ = (str); while (*q_) *o++ = *q_++; } while (0)
+    #define PUTN(v) do { char d_[12]; int n_ = 0; unsigned long x_ = (v); do { d_[n_++] = (char)('0' + x_ % 10); x_ /= 10; } while (x_); while (n_) *o++ = d_[--n_]; } while (0)
+    PUT("GET "); PUT(c->obfs_path); PUT(" HTTP/1.1\r\nHost: "); PUT(c->obfs_host);
+    if (c->obfs_port != 80) { *o++ = ':'; PUTN(c->obfs_port); }
+    PUT("\r\nUser-Agent: curl/7."); PUTN(r[16] % 52); *o++ = '.'; PUTN(r[17] % 3);
+    PUT("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "); PUT(key);
+    PUT("\r\nContent-Length: "); PUTN(body); PUT("\r\n\r\n");
+    #undef PUT
+    #undef PUTN
+    return (size_t)(o - out);
 }
 
 static size_t ss_tx_max(void *s_, size_t cap) {
     ss_sess_t *s = s_;
     const ss_cfg_t *c = s->cfg;
     size_t maxp = c->v2022 ? MAX_PAYLOAD22 : MAX_PAYLOAD, per = 2 + 2 * TAG;
+    if (s->obfs_tx) {               /* The obfs request header goes first. */
+        if (cap <= OBFS_HDR_MAX) return 0;
+        cap -= OBFS_HDR_MAX;
+    }
     if (!s->tx_started) {           /* Salt + header chunk(s): only the first payload piece. */
         size_t fixed = c->key_len + s->hdr_len + (c->v2022 ? 11 + TAG + 2 + TAG : per);
         size_t lim = maxp - s->hdr_len - (c->v2022 ? 2 : 0);
@@ -199,8 +257,25 @@ static size_t tx_first(ss_sess_t *s, const uint8_t *in, size_t len, uint8_t *out
     return o;
 }
 
+static size_t ss_tx_plain(ss_sess_t *s, const uint8_t *in, size_t len, uint8_t *out, size_t cap);
+
 static size_t ss_tx(void *s_, const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
     ss_sess_t *s = s_;
+    if (!s->obfs_tx) return ss_tx_plain(s, in, len, out, cap);
+    /* Shadowsocks bytes after the room of the longest header, then the header (it holds their
+     * length) and the bytes moved up to it. */
+    if (cap <= OBFS_HDR_MAX) return 0;
+    size_t o = ss_tx_plain(s, in, len, out + OBFS_HDR_MAX, cap - OBFS_HDR_MAX);
+    if (!o) return 0;
+    char h[OBFS_HDR_MAX];
+    size_t hl = obfs_header(s->cfg, o, h);
+    memmove(out + hl, out + OBFS_HDR_MAX, o);
+    memcpy(out, h, hl);
+    s->obfs_tx = 0;
+    return hl + o;
+}
+
+static size_t ss_tx_plain(ss_sess_t *s, const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
     size_t o = 0, maxp = s->cfg->v2022 ? MAX_PAYLOAD22 : MAX_PAYLOAD;
     if (!s->tx_started) {
         if (s->server) {                         /* Server role (tests): salt only. */
@@ -227,7 +302,7 @@ static size_t ss_tx(void *s_, const uint8_t *in, size_t len, uint8_t *out, size_
 }
 
 /* Data steps: the input is only read by the AEAD (the salt is not). */
-static int ss_rx_sg(void *s_) { return ((ss_sess_t *)s_)->rx_state != RX_SALT; }
+static int ss_rx_sg(void *s_) { uint8_t st = ((ss_sess_t *)s_)->rx_state; return st != RX_SALT && st != RX_OBFS; }
 static int ss_tx_sg(void *s_) { return ((ss_sess_t *)s_)->tx_started; }
 
 static size_t ss_rx_need(void *s_) {
@@ -236,6 +311,7 @@ static size_t ss_rx_need(void *s_) {
     case RX_SALT:  return s->cfg->key_len;
     case RX_HDR22: return 1 + 8 + s->cfg->key_len + 2 + TAG;
     case RX_LEN:   return 2 + TAG;
+    case RX_OBFS:  return 0;
     default:       return s->rx_plen + TAG;
     }
 }
@@ -248,6 +324,19 @@ static long ss_rx(void *s_, uint8_t *buf, size_t len, uint8_t **out, size_t *out
     (void)len;
     *out_len = 0;
     switch (s->rx_state) {
+    case RX_OBFS: {                          /* Reply header: up to its empty line. */
+        size_t i = 0;
+        while (i < len && s->obfs_crlf < 4) {
+            uint8_t want = (s->obfs_crlf & 1) ? '\n' : '\r';
+            if (buf[i] == want) s->obfs_crlf++;
+            else s->obfs_crlf = buf[i] == '\r' ? 1 : 0;
+            i++;
+        }
+        if (s->obfs_rx_n + i > OBFS_RX_MAX) return -1;
+        s->obfs_rx_n = (uint16_t)(s->obfs_rx_n + i);
+        if (s->obfs_crlf == 4) s->rx_state = RX_SALT;
+        return (long)i;
+    }
     case RX_SALT:
         derive(c, buf, s->rx_key);
         s->rx_state = (c->v2022 && !s->server) ? RX_HDR22 : RX_LEN;

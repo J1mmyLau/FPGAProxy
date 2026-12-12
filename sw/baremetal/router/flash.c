@@ -107,6 +107,11 @@ int flash_save_config(const char *text, size_t len) {
     size_t o = 0;
     if (need_mark) { memcpy(buf, mark, sizeof(mark) - 1); o = sizeof(mark) - 1; }
     memcpy(buf + o, text, len); buf[o + len] = 0;
+    if (read_compare(FLASH_CONFIG_OFFSET, buf, total) == 0) {
+        pc_free(buf);
+        printf("flash: configuration unchanged (%lu bytes), not rewritten\n", (unsigned long)total);
+        return 0;
+    }
     uint32_t t0 = i9_now_ms();
     int r = flash_write(FLASH_CONFIG_OFFSET, buf, total);
     pc_free(buf);

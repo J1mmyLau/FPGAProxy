@@ -206,6 +206,9 @@ static void report(tnat_t *e) {
     hw_remove(e);                                    /* (Counts what it forwarded.) */
     if (e->up + e->down < 65536) return;
     uint32_t cyc = (uint32_t)i9_cycles() - e->t0;
+#ifdef I9_PROFILE
+    { void i9_prof_freeze(void); i9_prof_freeze(); }
+#endif
     const char *name = i9_dns_name(e->dip);
     ip4_addr_t a; a.addr = e->dip;
     printf("perf: %s DIRECT-NAT up %lu B down %lu B in %lu kcycles\n", name ? name : ip4addr_ntoa(&a),
@@ -258,14 +261,14 @@ static tnat_t *create(uint32_t cip, uint16_t cport, uint32_t dip, uint16_t dport
 #endif
     e->cip = cip; e->cport = cport; e->dip = dip; e->dport = dport; e->wport = wport;
     memcpy(e->cmac, cmac, 6);
+#ifdef I9_PROFILE
+    if (!n_flows) i9_prof_mark();
+#endif
     e->t0 = (uint32_t)i9_cycles();
     unsigned hl = lan_hash(cip, cport, dip, dport), hw = wan_hash(wport);
     e->lnext = by_lan[hl]; by_lan[hl] = e;
     e->wnext = by_wan[hw]; by_wan[hw] = e;
     n_total++;
-#ifdef I9_PROFILE
-    if (!n_flows) i9_prof_mark();
-#endif
     if (++n_flows > peak_flows) peak_flows = n_flows;
     return e;
 }

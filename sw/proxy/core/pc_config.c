@@ -94,6 +94,7 @@ typedef struct {
     uint32_t *rule_target;                 /* Pool offsets of the rule targets. */
     uint32_t rt_cap;
     uint32_t member_name[PC_MAX_GROUPS][PC_MAX_MEMBERS];
+    uint32_t dialer_name[PC_MAX_OUTBOUNDS];        /* 0: none. */
     /* rule-providers: name -> behavior. */
     char providers[32][32];
     uint8_t provider_ip[32];
@@ -176,6 +177,9 @@ static int finish_outbound(pstate_t *ps, kv_t *kv, int n, const char **err) {
         else if (!strcmp(kv[i].key, "server")) copy(ob->server, kv[i].val, sizeof(ob->server));
         else if (!strcmp(kv[i].key, "port"))   ob->port = (uint16_t)atoi(kv[i].val);
         else if (!strcmp(kv[i].key, "udp"))    ob->udp = !strcmp(kv[i].val, "true");
+        else if (!strcmp(kv[i].key, "dialer-proxy") || !strcmp(kv[i].key, "underlying-proxy")) {
+            if (kv[i].val[0]) ps->dialer_name[cfg->n_outbounds - 1] = pool_add(ps, kv[i].val);
+        }
         else if (strcmp(kv[i].key, "type") && ob->proto->configure(ob, kv[i].key, kv[i].val, err) < 0)
             return -1;
     }
@@ -183,6 +187,8 @@ static int finish_outbound(pstate_t *ps, kv_t *kv, int n, const char **err) {
     if (ob->proto->configure(ob, NULL, NULL, err) < 0) return -1;
     return 0;
 }
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static int finish_group(pstate_t *ps, kv_t *kv, int n, const char **err) {
     pc_config_t *cfg = ps->cfg;
@@ -196,9 +202,20 @@ static int finish_group(pstate_t *ps, kv_t *kv, int n, const char **err) {
             if (gr->n >= PC_MAX_MEMBERS) { *err = "too many members in a proxy group"; return -1; }
             ps->member_name[g][gr->n++] = pool_add(ps, kv[i].val);
         }
-        /* type: select (url-test / fallback / load-balance behave as select: first member). */
+        else if (!strcmp(kv[i].key, "type")) {
+            if (!strcmp(kv[i].val, "url-test")) gr->kind = PC_GROUP_URLTEST;
+            else if (!strcmp(kv[i].val, "fallback")) gr->kind = PC_GROUP_FALLBACK;
+            /* (select; load-balance / relay behave as select: first member.) */
+        }
+        else if (!strcmp(kv[i].key, "url")) copy(gr->url, kv[i].val, sizeof(gr->url));
+        else if (!strcmp(kv[i].key, "interval")) gr->interval = (uint16_t)clampi(atoi(kv[i].val), 10, 65535);
+        else if (!strcmp(kv[i].key, "timeout")) gr->timeout = (uint16_t)clampi(atoi(kv[i].val), 100, 60000);
+        else if (!strcmp(kv[i].key, "tolerance")) gr->tolerance = (uint16_t)clampi(atoi(kv[i].val), 0, 60000);
     }
     if (!gr->name[0] || !gr->n) { *err = "proxy group needs a name and proxies"; return -1; }
+    if (!gr->url[0]) copy(gr->url, PC_CHECK_URL, sizeof(gr->url));
+    if (!gr->interval) gr->interval = 300;
+    if (!gr->timeout) gr->timeout = 5000;
     cfg->n_groups++;
     return 0;
 }
@@ -226,6 +243,43 @@ int pc_group_select(pc_config_t *cfg, const char *group, const char *member) {
     for (int i = 0; i < g->n; i++)
         if (!strcmp(pc_target_name(cfg, g->members[i]), member)) { g->selected = (uint8_t)i; return 0; }
     return -2;
+}
+
+uint16_t pc_target_delay(const pc_config_t *cfg, const uint16_t *delay, int t) {
+    for (int depth = 0; t >= PC_MAX_OUTBOUNDS && depth < 8; depth++) {
+        const pc_group_t *g = &cfg->groups[t - PC_MAX_OUTBOUNDS];
+        t = g->members[g->selected];
+    }
+    return t >= 0 && t < cfg->n_outbounds ? delay[t] : PC_DELAY_UNTESTED;
+}
+
+int pc_group_autoselect(pc_config_t *cfg, const uint16_t *delay,
+                        void (*switched)(const pc_config_t *cfg, int group, uint16_t delay)) {
+    int changes = 0;
+    for (int pass = 0; pass < 2; pass++)          /* (A group may follow one listed after it.) */
+        for (int k = 0; k < cfg->n_groups; k++) {
+            pc_group_t *g = &cfg->groups[k];
+            int pick = -1;
+            uint16_t best = PC_DELAY_DEAD;
+            if (g->kind == PC_GROUP_URLTEST) {
+                for (int i = 0; i < g->n; i++) {
+                    uint16_t d = pc_target_delay(cfg, delay, g->members[i]);
+                    if (d != PC_DELAY_UNTESTED && d < best) { best = d; pick = i; }
+                }
+                uint16_t now = pc_target_delay(cfg, delay, g->members[g->selected]);
+                if (pick < 0 || (now != PC_DELAY_UNTESTED && now != PC_DELAY_DEAD &&
+                                 (uint32_t)now <= (uint32_t)best + g->tolerance)) continue;
+            } else if (g->kind == PC_GROUP_FALLBACK) {
+                for (int i = 0; i < g->n && pick < 0; i++)
+                    if ((best = pc_target_delay(cfg, delay, g->members[i])) != PC_DELAY_DEAD) pick = i;
+                if (pick < 0) continue;                 /* All dead: unchanged. */
+            } else continue;
+            if (pick == g->selected) continue;
+            g->selected = (uint8_t)pick;
+            changes++;
+            if (switched) switched(cfg, k, best);
+        }
+    return changes;
 }
 
 /* Rules ---------------------------------------------------------------------------------------- */
@@ -359,6 +413,15 @@ void pc_config_free(pc_config_t *c) {
     pc_free(c);
 }
 
+/* Whether a target can resolve to a chained outbound (one with a dialer-proxy). */
+static int reaches_chained(const pc_config_t *c, int t, int depth) {
+    if (t < 0 || depth > 8) return 0;
+    if (t < PC_MAX_OUTBOUNDS) return c->outbounds[t].dialer != 0;
+    const pc_group_t *g = &c->groups[t - PC_MAX_OUTBOUNDS];
+    for (int i = 0; i < g->n; i++) if (reaches_chained(c, g->members[i], depth + 1)) return 1;
+    return 0;
+}
+
 static int resolve_names(pstate_t *ps, const char **err) {
     pc_config_t *c = ps->cfg;
     for (int g = 0; g < c->n_groups; g++)
@@ -366,6 +429,16 @@ static int resolve_names(pstate_t *ps, const char **err) {
             int t = pc_target_find(c, c->pool + ps->member_name[g][m]);
             if (t == -100) { *err = "proxy group member is not a proxy, group, DIRECT or REJECT"; return -1; }
             c->groups[g].members[m] = (int16_t)t;
+        }
+    for (int i = 0; i < c->n_outbounds; i++) {
+        if (!ps->dialer_name[i]) continue;
+        int t = pc_target_find(c, c->pool + ps->dialer_name[i]);
+        if (t < 0) { *err = "dialer-proxy is not a proxy or group"; return -1; }
+        c->outbounds[i].dialer = (int16_t)(t + 1);
+    }
+    for (int i = 0; i < c->n_outbounds; i++)       /* (Also rules out loops.) */
+        if (c->outbounds[i].dialer && reaches_chained(c, c->outbounds[i].dialer - 1, 0)) {
+            *err = "dialer-proxy can reach a proxy with a dialer-proxy itself (one level only)"; return -1;
         }
     for (int i = 0; i < c->n_rules; i++) {
         int t = pc_target_find(c, c->pool + ps->rule_target[i]);
@@ -428,6 +501,11 @@ pc_config_t *pc_config_load(const char *text, const char **err, int *line) {
                 else if (!strcmp(s, "mode"))        cfg->mode_direct = !strcmp(val, "direct");
                 else if (!strcmp(s, "fast-direct")) cfg->fast_direct = strcmp(val, "false") != 0;
                 else if (!strcmp(s, "secret"))      copy(cfg->secret, val, sizeof(cfg->secret));
+                else if (!strcmp(s, "thermal-limit")) {
+                    int l = atoi(val);
+                    if (l < 50 || l > 100) { *err = "thermal-limit: 50..100 (C)"; goto fail; }
+                    cfg->thermal_limit = (uint8_t)l;
+                }
                 else if (!strcmp(s, "wan-ip"))      copy(cfg->wan_ip, val, sizeof(cfg->wan_ip));
                 else if (!strcmp(s, "wan-gateway")) copy(cfg->wan_gateway, val, sizeof(cfg->wan_gateway));
                 else if (!strcmp(s, "wan-dns"))     copy(cfg->wan_dns, val, sizeof(cfg->wan_dns));
@@ -499,6 +577,8 @@ static int resolve_group(const pc_config_t *cfg, int t) {
     }
     return t >= PC_MAX_OUTBOUNDS ? PC_TARGET_REJECT : t;
 }
+
+int pc_target_outbound(const pc_config_t *cfg, int target) { return resolve_group(cfg, target); }
 
 int pc_route(const pc_config_t *cfg, const pc_match_t *m, int *rule) {
     char d[256];

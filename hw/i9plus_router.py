@@ -109,9 +109,12 @@ class _CRG(LiteXModule):
         self.pll = pll = (S7MMCM if sdram_cal else S7PLL)(speedgrade=-1)
         self.comb += pll.reset.eq(self.rst)
         pll.register_clkin(platform.request("clk25"), 25e6)
+        # The 200 MHz first: CLKOUT0 is the one output with a fractional divider. sys and the SDRAM
+        # clock need the same (integer) one: "107.69 MHz" once got a fractional sys clock next to an
+        # integer SDRAM clock, 107.30 vs 108.52 MHz, and the SDRAM never worked.
+        pll.create_clkout(self.cd_idelay, 200e6)
         pll.create_clkout(self.cd_sys,    sys_clk_freq)
         pll.create_clkout(self.cd_sys_ps, sys_clk_freq, phase=sdram_phase)
-        pll.create_clkout(self.cd_idelay, 200e6)
         platform.add_false_path_constraints(self.cd_sys.clk, pll.clkin)
 
         # SDRAM clock: phase-shifted copy of sys_clk forwarded through an ODDR.
@@ -119,6 +122,13 @@ class _CRG(LiteXModule):
 
         # IDELAYCTRL for the RGMII RX input delays.
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
+
+    def do_finalize(self):
+        c = self.pll.compute_config()
+        assert c["clkout1_divide"] == c["clkout2_divide"], \
+            f"sys and SDRAM clocks differ: VCO {c['vco']/1e6:.2f} MHz / {c['clkout1_divide']} vs / {c['clkout2_divide']}"
+        print(f"MMCM: VCO {c['vco']/1e6:.3f} MHz, sys + SDRAM clock {c['clkout1_freq']/1e6:.3f} MHz "
+              f"(/{c['clkout1_divide']}), IDELAY {c['clkout0_freq']/1e6:.3f} MHz (/{c['clkout0_divide']})")
 
 # RouterSoC ----------------------------------------------------------------------------------------
 
@@ -149,11 +159,11 @@ class RouterSoC(SoCCore):
             common.fixup_opensbi_region(self)
         common.add_common_constants(self)
 
-        # SDRAM clock phase leveling by the BIOS (CSRs sdram_clk_phase_*, clkout1 = sys_ps). Its
+        # SDRAM clock phase leveling by the BIOS (CSRs sdram_clk_phase_*, clkout2 = sys_ps). Its
         # check must reach the SDRAM: the BIOS cannot flush VexiiRiscv's caches (no Zicbom, no
         # CONFIG_L2_SIZE), so it writes and reads back 256 KiB (> L1 16 KiB + L2 64 KiB).
         if sdram_cal:
-            self.sdram_clk_phase = S7MMCMPhaseStepper(self.crg.pll, clkout=1)
+            self.sdram_clk_phase = S7MMCMPhaseStepper(self.crg.pll, clkout=2)
             self.add_constant("SDRAM_CLK_PHASE_CHECK_WORDS", 65536)
 
         # SDRAM (8 MB, through the write-back L2: required since the DQM pins are tied low) ------
@@ -204,6 +214,9 @@ class RouterSoC(SoCCore):
             common.add_crypto(self)
         common.add_dmacopy(self)
 
+        # Die temperature / supplies (firmware thermal protection) ----------------------------------
+        common.add_xadc(self, sys_clk_freq)
+
         # LED --------------------------------------------------------------------------------------
         self.leds = LedChaser(
             pads         = platform.request_all("user_led"),
@@ -240,11 +253,24 @@ def main():
     parser.add_argument("--vivado-place",  default=None,
         help="place_design directive (default: ExtraTimingOpt; ExtraNetDelay_high above 100 MHz, the only "
              "one of six tried that met timing at 110 MHz).")
+    parser.add_argument("--no-x25519",     action="store_true",
+                        help="Without the X25519 engine (crypto/x25519.py).")
+    parser.add_argument("--wan-nbufs",     default=None, type=int,
+        help="RX DMA buffers of the WAN MAC (power of 2; default common.ETH_NBUFS[1]).")
+    parser.add_argument("--no-dma-interleave", action="store_true",
+        help="DMA bus: one master at a time (the default interleaves the masters' bursts).")
     parser.add_argument("--build",         action="store_true",       help="Run the FPGA toolchain.")
     parser.add_argument("--no-compile-software", action="store_true", help="Skip the BIOS build.")
     parser.add_argument("--load",          action="store_true",       help="Load bitstream (SRAM, volatile).")
     args = parser.parse_args()
+    if args.no_x25519:
+        common.WITH_X25519 = False
+    if args.wan_nbufs:
+        assert args.wan_nbufs & (args.wan_nbufs - 1) == 0, "--wan-nbufs: a power of 2"
+        common.ETH_NBUFS[1] = args.wan_nbufs
 
+    if not args.no_dma_interleave:
+        common.interleave_dma_bus()
     soc = RouterSoC(
         toolchain     = args.toolchain,
         sys_clk_freq  = args.sys_clk_freq,

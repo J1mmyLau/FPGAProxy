@@ -8,11 +8,14 @@
  * HTTP API on the LAN address, port 9090 (subset of mihomo's REST API, so its web dashboards and
  * curl can drive it; "secret:" in the configuration -> "Authorization: Bearer <secret>"):
  *   GET    /version /configs /configs/raw /proxies /proxies/:name /rules /connections /ruledb
+ *          /thermal              die temperature, VCCINT, throttling state (router, not mihomo)
  *   PUT    /configs              body: YAML, or {"payload": "<yaml>"}: replace the configuration,
- *                                and store it in SPI flash (kept across reboots)
+ *                                and store it in SPI flash (kept across reboots); with
+ *                                ?save=false only until the next reboot (trying one out)
  *   PATCH  /configs              {"mode": "rule" | "direct"}
  *   PUT    /proxies/:group       {"name": "<member>"}: select group member
  *   DELETE /connections[/:id]    close connections (e.g. to apply new rules to all)
+ *   PUT    /thermal              {"temperature": C}: simulation builds only (test of throttling)
  */
 #include <string.h>
 #include <stdio.h>
@@ -20,6 +23,8 @@
 #include "lwip/tcp.h"
 #include "lwip/dns.h"
 #include "router.h"
+#include "pc_crypto.h"
+#include "thermal.h"
 #include "pc_config.h"
 #include "pc_ruledb.h"
 
@@ -53,6 +58,14 @@ int cfg_install(pc_config_t *cfg, const char **err) {
     cfg_gen_t *old = cur;
     cur = g;
     if (old) {
+        /* Health check results of outbounds that are still there (same name and server). */
+        for (int i = 0; i < cfg->n_outbounds; i++)
+            for (int j = 0; j < old->cfg->n_outbounds; j++)
+                if (!strcmp(cfg->outbounds[i].name, old->cfg->outbounds[j].name) &&
+                    !strcmp(cfg->outbounds[i].server, old->cfg->outbounds[j].server)) {
+                    g->ob_delay[i] = old->ob_delay[j];
+                    break;
+                }
         /* Keep the group selections of the previous configuration where the names still exist. */
         for (int k = 0; k < old->cfg->n_groups; k++) {
             const pc_group_t *og = &old->cfg->groups[k];
@@ -65,20 +78,39 @@ int cfg_install(pc_config_t *cfg, const char **err) {
     return 0;
 }
 
+/* One lookup per server name (an airport's nodes share a few: one request each would fill lwIP's
+ * DNS table), its address given to every outbound with that name. */
+static void set_server_ip(int i, const ip_addr_t *ip) {
+    const char *name = cur->cfg->outbounds[i].server;
+    for (int j = 0; j < cur->cfg->n_outbounds; j++)
+        if (!strcmp(cur->cfg->outbounds[j].server, name)) { cur->ob_ip[j] = *ip; cur->ob_ok[j] = 1; }
+}
+
 static void dns_found(const char *name, const ip_addr_t *ip, void *arg) {
     uint32_t v = (uint32_t)(uintptr_t)arg, id = v >> 8, i = v & 0xff;
     if (!cur || cur->id != id || i >= (uint32_t)cur->cfg->n_outbounds) return;
-    if (ip) { cur->ob_ip[i] = *ip; cur->ob_ok[i] = 1; printf("proxy: %s -> %s\n", name, ipaddr_ntoa(ip)); }
-    else printf("proxy: cannot resolve %s\n", name);
+    if (ip) {
+        if (!cur->ob_ok[i] || !ip_addr_cmp(&cur->ob_ip[i], ip)) printf("proxy: %s -> %s\n", name, ipaddr_ntoa(ip));
+        set_server_ip((int)i, ip);
+    } else if (!cur->ob_ok[i]) printf("proxy: cannot resolve %s\n", name);
 }
 
+/* Called every 5 s: names not resolved yet; every 10 minutes all of them again (the addresses of
+ * a name can change: an airport's have TTLs of seconds), the outbounds keeping their address
+ * meanwhile. */
 void cfg_resolve_servers(void) {
+    static uint32_t calls;
     if (!cur) return;
+    int refresh = ++calls % 120 == 0;
     for (int i = 0; i < cur->cfg->n_outbounds; i++) {
-        if (cur->ob_ok[i]) continue;
-        err_t e = dns_gethostbyname(cur->cfg->outbounds[i].server, &cur->ob_ip[i], dns_found,
-                                    (void *)(uintptr_t)((cur->id << 8) | (uint32_t)i));
-        if (e == ERR_OK) cur->ob_ok[i] = 1;
+        if (cur->ob_ok[i] && !refresh) continue;
+        const char *name = cur->cfg->outbounds[i].server;
+        int j = 0;
+        while (j < i && strcmp(cur->cfg->outbounds[j].server, name)) j++;
+        if (j < i) continue;                            /* (Looked up for outbound j.) */
+        ip_addr_t ip;
+        err_t e = dns_gethostbyname(name, &ip, dns_found, (void *)(uintptr_t)((cur->id << 8) | (uint32_t)i));
+        if (e == ERR_OK) set_server_ip(i, &ip);
     }
 }
 
@@ -117,6 +149,18 @@ static void ob_json(obuf_t *o, const char *s) {
 }
 
 /* Request parsing helpers ----------------------------------------------------------------------- */
+
+/* Value of "key": <integer> in a JSON body (def if absent). */
+static int json_int(const char *body, const char *key, int def) {
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *k = strstr(body, pat);
+    if (!k) return def;
+    const char *p = k + strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '-' && (*p < '0' || *p > '9')) return def;
+    return atoi(p);
+}
 
 /* Value of "key": "..." in a JSON body, unescaped into a new buffer (NULL if absent). */
 static char *json_string(const char *body, size_t len, const char *key) {
@@ -198,13 +242,23 @@ static void proxy_obj(obuf_t *o, const pc_config_t *c, int t) {
         ob_str(o, ",\"server\":"); ob_json(o, ob->server);
     } else {
         const pc_group_t *g = &c->groups[t - PC_MAX_OUTBOUNDS];
-        ob_str(o, ",\"type\":\"Selector\",\"now\":");
+        static const char *const kinds[] = {"Selector", "URLTest", "Fallback"};
+        ob_str(o, ",\"type\":"); ob_json(o, kinds[g->kind < 3 ? g->kind : 0]);
+        ob_str(o, ",\"now\":");
         ob_json(o, pc_target_name(c, g->members[g->selected]));
         ob_str(o, ",\"all\":[");
         for (int i = 0; i < g->n; i++) { if (i) ob_str(o, ","); ob_json(o, pc_target_name(c, g->members[i])); }
         ob_str(o, "]");
     }
-    ob_str(o, ",\"history\":[]}");
+    /* Health checks (mihomo: delay 0 = failed); outbounds and groups (their selection's). */
+    uint16_t d = c == cur->cfg && t >= 0 ? pc_target_delay(c, cur->ob_delay, t) : PC_DELAY_UNTESTED;
+    char tmp[48];
+    if (d == PC_DELAY_UNTESTED) ob_str(o, ",\"history\":[]}");
+    else {
+        snprintf(tmp, sizeof(tmp), ",\"alive\":%s,\"history\":[{\"delay\":%u}]}",
+                 d == PC_DELAY_DEAD ? "false" : "true", d == PC_DELAY_DEAD ? 0 : d);
+        ob_str(o, tmp);
+    }
 }
 
 static void proxy_json(obuf_t *o, const pc_config_t *c, int t) {
@@ -219,13 +273,22 @@ static const char *rule_kind(uint8_t t) {
     return t <= PC_RULE_MATCH ? k[t] : "?";
 }
 
+static const char *req_query = "";        /* The request's query string (after '?'). */
+
 static int handle(const char *method, char *path, const char *req, const char *body, size_t blen,
                   obuf_t *o, const char **ctype) {
     pc_config_t *c = cur->cfg;
     char tmp[96];
     *ctype = "application/json";
     if (!strcmp(path, "/") ) { ob_str(o, "{\"hello\":\"i9plus router\"}"); return 200; }
-    if (!strcmp(path, "/version")) { ob_str(o, "{\"version\":\"i9plus-router\",\"meta\":false}"); return 200; }
+    if (!strcmp(path, "/version")) {                  /* (+ the X25519 engine's boot measurement) */
+        char v[128];
+        snprintf(v, sizeof(v), "{\"version\":\"i9plus-router\",\"meta\":false,"
+            "\"x25519\":{\"hw\":%s,\"us\":%d,\"softwareUs\":%d}}",
+            pc_x25519_hw ? "true" : "false", x25519_hw_us, x25519_sw_us);
+        ob_str(o, v);
+        return 200;
+    }
     if (!strcmp(path, "/configs") && !strcmp(method, "GET")) {
         snprintf(tmp, sizeof(tmp), "{\"port\":0,\"socks-port\":0,\"redir-port\":%u,", c->redir_port);
         ob_str(o, tmp);
@@ -269,10 +332,12 @@ static int handle(const char *method, char *path, const char *req, const char *b
             pc_free(payload);
             return 400;
         }
-        int saved = flash_save_config(cur->cfg->text, cur->cfg->text_len);
+        int keep = strstr(req_query, "save=false") == NULL;
+        int saved = keep ? flash_save_config(cur->cfg->text, cur->cfg->text_len) : -1;
         printf("control: configuration %lu installed: %d proxies, %d groups, %d rules (%d skipped), "
                "parsed in %lu ms, %s\n", (unsigned long)cur->id, nc->n_outbounds, nc->n_groups, nc->n_rules,
-               nc->n_skipped, (unsigned long)(t1 - t0), saved == 0 ? "saved to flash" : "not saved (no flash)");
+               nc->n_skipped, (unsigned long)(t1 - t0),
+               saved == 0 ? "saved to flash" : keep ? "not saved (no flash)" : "not saved (save=false)");
         snprintf(tmp, sizeof(tmp), "{\"generation\":%lu,\"rules\":%d,\"skipped\":%d,\"saved\":%s}",
                  (unsigned long)cur->id, nc->n_rules, nc->n_skipped, saved == 0 ? "true" : "false");
         ob_str(o, tmp);
@@ -290,9 +355,21 @@ static int handle(const char *method, char *path, const char *req, const char *b
     }
     if (!strncmp(path, "/proxies/", 9)) {
         char *name = path + 9;
+        size_t nl = strlen(name);
+        int delay = nl > 6 && !strcmp(name + nl - 6, "/delay");
+        if (delay) name[nl - 6] = 0;
         url_decode(name);
         int t = pc_target_find(c, name);
         if (t == -100) return 404;
+        if (delay) {            /* (mihomo tests now; here: the last background check's result.) */
+            uint16_t d = t >= 0 ? pc_target_delay(c, cur->ob_delay, t) : PC_DELAY_UNTESTED;
+            probe_kick();
+            if (d == PC_DELAY_UNTESTED) { ob_str(o, "{\"message\":\"not checked (only url-test / fallback members are)\"}"); return 503; }
+            if (d == PC_DELAY_DEAD) { ob_str(o, "{\"message\":\"Timeout\"}"); return 408; }
+            snprintf(tmp, sizeof(tmp), "{\"delay\":%u}", d);
+            ob_str(o, tmp);
+            return 200;
+        }
         if (!strcmp(method, "PUT")) {
             char *m = json_string(body, blen, "name");
             int r = m ? pc_group_select(c, name, m) : -1;
@@ -328,6 +405,17 @@ static int handle(const char *method, char *path, const char *req, const char *b
     }
     if (!strncmp(path, "/connections/", 13) && !strcmp(method, "DELETE"))
         return proxy_close_one(path + 13) < 0 ? 404 : 204;
+    if (!strcmp(path, "/thermal")) {
+        if (!strcmp(method, "PUT")) {
+            int t = json_int(body, "temperature", -1000);
+            if (t < -40 || t > 150) return 400;
+            return thermal_set_sim(t) < 0 ? 404 : 204;
+        }
+        ob_need(o, 256);
+        if (o->oom) return 500;
+        o->n += thermal_json(o->p + o->n, o->cap - o->n);
+        return 200;
+    }
     if (!strcmp(path, "/ruledb")) {
         ob_str(o, "{\"sections\":[");
         for (int i = 0; i < pc_ruledb_sections(); i++) {
@@ -420,6 +508,7 @@ static void dispatch(hconn_t *h, char *hdr_end) {
     }
     char *q = strchr(path, '?');
     if (q) *q = 0;
+    req_query = q ? q + 1 : "";
     n_requests++;
     if (!strcmp(method, "OPTIONS")) { reply(h, 204, "text/plain", "", 0); return; }
     if (cur->cfg->secret[0]) {

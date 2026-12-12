@@ -2,7 +2,7 @@
 
 **一块 XC7A50T 小板上的硬件加速透明代理路由器：LiteX SoC + VexiiRiscv + 裸机 lwIP**
 
-版本：2026-12-11 · 适用代码：本仓库 `main` 分支
+版本：2026-12-12（第 10 章是 12-11 版之后的改动） · 适用代码：本仓库 `main` 分支
 
 ---
 
@@ -25,12 +25,15 @@ FPGAProxy 把 Colorlight i9plus v6.1 这块 LED 接收卡改造成一台 **类 m
 
 | 指标 | 数值 | 来源 |
 |---|---|---|
-| CPU 主频 | 110 MHz（VexiiRiscv RV32IMC） | 真板 |
-| Shadowsocks 代理吞吐 | 约 100–110 Mbit/s（上下行，100 MHz 换算） | 周期精确仿真 |
-| VMess 代理吞吐 | 约 80–100 Mbit/s | 周期精确仿真 |
-| 直连 NAT（硬件快路径） | 仿真 600–725 Mbit/s（受仿真主机注入速度限制）；真板与千兆 Wi-Fi 同速（受外网带宽限制） | 仿真 / 真板 |
+| CPU 主频 | 100 MHz 正式版（Flash），107.5 MHz 候选（VexiiRiscv RV32IMC） | 真板 |
+| Shadowsocks 代理吞吐 | 下载 256–296、上传 328–353 Mbit/s（107.5 MHz） | 真板，局域网 |
+| VMess 代理吞吐 | 约 180–200 Mbit/s（100 MHz 换算） | 周期精确仿真 |
+| 直连 NAT（硬件快路径） | 544–670 Mbit/s（测试链路含 Wi-Fi） | 真板 |
 | 并发代理连接 | 2000 条同时在线、0 失败 | 仿真 |
-| FPGA 资源（110 MHz 版） | LUT 77.3%、FF 34.1%、BRAM 89.3%、DSP 20% | Vivado |
+| X25519 标量乘 | 2.8 ms（硬件引擎；软件 65 ms） | 真板 |
+| FPGA 资源（100 MHz 正式版） | LUT 85.5%、FF 34.8%、BRAM 98%、DSP 62.5% | Vivado |
+
+（第 1–9 章写于 2026-12-11，当时代理吞吐约 100–110 Mbit/s；之后的改动见第 10 章。）
 
 ---
 
@@ -629,7 +632,8 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 ## 8. 真板验证记录
 
-测试方式：比特流加载到 FPGA SRAM，固件经 JTAG 引导，**没有写 Flash**。110 MHz。
+测试方式：比特流加载到 FPGA SRAM，固件经 JTAG 引导，**没有写 Flash**。110 MHz。（这是 12-11 的第一轮；
+之后的真板测试和 Flash 部署见第 10 章。）
 
 **环境**
 
@@ -692,6 +696,77 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 ---
 
+## 10. 12-11 之后的改动
+
+这一版的目标是把真板上的代理做快、让板子能脱机日常使用，并把空着的 FPGA 资源（主要是 DSP）用起来。
+所有改动都先过单元测试和 Verilator 端到端回归，再加载到 SRAM 上板，最后才写 Flash。
+
+### 10.1 真板上发现的瓶颈（按发现顺序）
+
+| 现象 | 根因 | 修正 |
+|---|---|---|
+| 经代理的下载只有 60–100 Mbit/s | WAN 的 RX FIFO（8 KB ≈ 5 帧）吸收不了 Wi-Fi 聚合帧的线速突发 | RX FIFO 加大到 LAN 16 KB / WAN 32 KB（BIOS ROM 64 → 32 KB 腾出 BRAM） |
+| 客户端一丢包，代理连接就塌到 0.5 Mbit/s | lwIP 发送端只有 Reno；macOS 的重复 ACK 会缩窗口，不触发快速重传；RTO 恒为 1.5 s | lwIP 补丁 0008：按 SACK 补发，按帧补发空洞；慢定时器 100 ms |
+| VPS 下载时 WAN 溢出，主循环约 100 ms 不收帧 | 乱序队列在 2 MB 窗口下变成平方开销（`pbuf_cat` 从头走到尾、插入时线性查找） | 补丁 0009–0011（见 README） |
+| 缓冲够用却仍然溢出 | VexiiRiscv 的 DMA 桥同一个 AXI ID 只放行一个突发；所有 DMA 主设备的 ID 恒为 0，每个 64 字节突发都要等上一个的响应 | 每个主设备轮换两个 ID，同时有 2 个突发在途 |
+| RX 复制（memcpy）占约 20% CPU | 零拷贝缓冲被 lwIP 队列占着，空闲缓冲低于保留线后只能复制 | WAN 512 → 1024 个缓冲（索引 FIFO 放进 BRAM），保留线 50% |
+| 发包路径占约 15% CPU | GSO 每帧都要拷头部模板进槽、重算校验和，并写 5–7 次 CSR | 硬件 TSO（10.2） |
+| 107.69 MHz 的比特流起不来 | LiteX MMCM 求解器让 sys（107.30）和 SDRAM（108.52）时钟用了不同的分频 | `_CRG` 强制两者同一整数分频（README「LiteX MMCM 的坑」） |
+
+### 10.2 新硬件
+
+- **TSO**（`hw/ethdma.py` `EthTxDMA`）：
+  - 同一个大段的每一帧都引用段自己的头部；`tx_csum` CSR 增加 `tso / first / last / n` 字段。
+  - 引擎在打包写帧缓冲时按固定偏移改写 IP 总长、IP ID（每帧 +1）、TCP 序号（每帧 +n），非末帧清 FIN/PSH。
+  - 新增 `PATCH_IP` 状态写回 IP 校验和，`TSO_SUM` 状态补入本帧 TCP 长度。
+  - 单元测试：切出的帧与标准协议栈逐字节一致。
+- **X25519 引擎**（`hw/crypto/x25519.py`）：
+  - 15 个 17 位肢，15 个 DSP 组成脉动乘法链，后接进位 / 折叠流水级。
+  - 一块 RAMB18 做寄存器堆；微码执行 Montgomery 阶梯（每步 18 个运算）和求逆，按标量位映射槽号完成交换，恒定时间。
+  - 每次标量乘固定 272869 周期。
+  - 单元测试覆盖 771 个单独运算，以及 RFC 7748 向量和随机向量。
+- **DSP 化**：ChaCha 的 16 个 32 位加法、Poly1305 的部分和、约简和标签加法都标了 `use_dsp`。DSP 从 24 个增加到 75 个，
+  LUT 反而少了 852 个（这个数已包含 X25519 引擎）。
+- **时序修整**：
+  - `AXIBurstReader` 只要能放下一个整突发就接受命令；
+  - dmacopy 的读地址和剩余字数改成按突发递增的寄存器；
+  - RX 校验和每个字先打一拍再累加。
+- **XADC 温度监控**（`hw/common.py` `add_xadc()`）。
+
+### 10.3 新固件功能
+
+- 窗口自动调节：按 RTT 和每个 RTT 的收发量调整，单连接最多 2 MB，全部连接共 3 MB 预算，空闲 2 s 后收回。
+  真实外网上的单连接吞吐原来受 64 KB 窗口限制。
+- simple-obfs（http）：机场常见的 ss + obfs 节点可以直接用。
+- url-test / fallback 健康检查。
+- 代理链（`dialer-proxy` / `underlying-proxy`）：经 lwIP 回环把连接交回给自己，复用全部转发逻辑。
+- 温控。
+- `PUT /configs?save=false`。
+- 出站域名合并解析。
+- 内置全直连的兜底配置。
+- 详见 README 的固件一节。
+
+### 10.4 部署
+
+板子从 Flash 启动、日常使用。每次写 Flash 都按同一个流程：
+
+1. 整片读出备份；
+2. 写入时带 `--verify`；
+3. 写完再整片回读，逐区比对；
+4. 上电验收：控制接口、经代理的 HTTP 和 UDP（NTP）、直连、局域网 NAT、温度。
+
+当前 Flash 里是 100 MHz 版（TSO + WAN 1024 + DSP / X25519）。107.5 MHz 串口版已经过时序收敛和 SRAM 上板验证，作为下一版候选。
+
+### 10.5 还能做的
+
+- 提频：让 late-ALU 的分支晚一拍跳转（VexiiRiscv `Param.scala` 里 late-ALU 的 `jumpAt` 写死为 `lateAluAt`），
+  或去掉 GShare / late ALU。有 CPU 正确性风险，需要大量回归。
+- TLS 1.3 客户端（Trojan / VLESS）：记录层用现有 AEAD 引擎，握手用 X25519 引擎。
+- X25519 两套乘法器并行（再用 15 个 DSP）。只有握手频繁时才有意义。
+- 硬件流表两路组相联；UDP 进硬件流表。
+
+---
+
 ## 附录 A：代码结构
 
 | 目录 | 内容 | 规模 |
@@ -701,7 +776,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | `sim/` | Verilator 仿真 SoC、SPI NOR Flash 模型 | 约 800 行 |
 | `sw/baremetal/router/` | 裸机路由固件：主循环、网卡驱动、DHCP、DNS、代理引擎、UDP 代理、TCP NAT、ICMP NAT、控制 API、Flash | 约 3,800 行 C |
 | `sw/baremetal/common/` | 平台层：分配器、memcpy 分流、时间 | 约 400 行 |
-| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×5 | — |
+| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×11 | — |
 | `sw/proxy/core/` | proxy-core：密码学、AEAD 后端、协议插件、配置 / 规则 / 规则数据库 / 嗅探 | 约 3,800 行 C |
 | `sw/proxy/test/` | 主机单元测试、Linux 端到端、仿真端到端 | 约 1,500 行 |
 | `sw/proxy/linux/`、`sw/buildroot/`、`sw/bootimg/`、`sw/dts/` | Linux 版：`proxyd`、Buildroot 外部树、加载器、设备树 | — |
@@ -711,8 +786,8 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 | 参数 | 值 | 位置 |
 |---|---|---|
-| 收包缓冲 | 每 MAC 128 × 2 KB | `hw/common.py` `ETH_NBUFS` |
-| 帧 FIFO | 8 KB | `hw/ethdma.py` |
+| 收包缓冲 | LAN 128、WAN 512（正式版 1024）× 2 KB | `hw/common.py` `ETH_NBUFS`、`--wan-nbufs` |
+| 帧 FIFO | LAN 16 KB、WAN 32 KB | `hw/common.py` `ETH_RX_FIFO_WORDS` |
 | 发包分散聚集 | 每帧 ≤ 8 段 | `hw/ethdma.py` |
 | AEAD 描述符队列 | 16 项（可边跑边补）；固件每步 ≤ 48 段 | `hw/crypto/realign.py`、`proxy_lwip.c` |
 | NAT 硬件流表 | 512 项直接映射，一条连接占 2 项 | `hw/natfast.py` |
@@ -721,7 +796,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | NAT 端口段 | 16384–49151 | `tcp_nat.c` |
 | 代理连接空闲 / 让位 | 300 s / 30 s | `proxy_lwip.c` |
 | 接纳预留（TCP / UDP） | 1 MB / 768 KB | `proxy_lwip.c`、`udp_proxy.c` |
-| TCP 接收窗口 / 发送缓冲 | 42 × MSS / 64 × MSS | `lwipopts.h` |
+| TCP 接收窗口 / 发送缓冲 | 初始 44 × MSS / 64 × MSS，代理连接自动加大到 ≤ 2 MB（共 3 MB） | `lwipopts.h`、`proxy_lwip.c` |
 | DNS 地址 → 域名记录 | 1024 条 | `dnsrelay.c` |
 | 控制台缓冲 | 32 KB | `main.c` |
 | PHY 链路检查 | 每 10 s，约 0.9 ms | `main.c` |

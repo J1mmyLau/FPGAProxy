@@ -18,9 +18,19 @@ void pc_aead_sg_begin(uint8_t *buf, size_t len, const pc_piece_t *pieces, int np
 }
 void pc_aead_sg_end(void) { sg.buf = 0; }
 
-void (*pc_aead_busy_hook)(void);
-static inline void busy_work(uint32_t len) {
-    if (len >= PC_AEAD_BUSY_MIN && pc_aead_busy_hook) pc_aead_busy_hook();
+int (*pc_aead_busy_hook)(int first);
+uint32_t pc_aead_wait_cycles, pc_aead_waits;
+uint32_t pc_cycles(void) __attribute__((weak));        /* (Platform's cycle counter, if any.) */
+/* Wait for an engine (status register bit 0), giving the time to the busy hook (in steps, so that
+ * a scatter-gather command can be fed between them). */
+static inline void busy_wait(volatile uint32_t *status, uint32_t len, void (*feed)(void *), void *arg) {
+    int more = len >= PC_AEAD_BUSY_MIN && pc_aead_busy_hook, first = 1;
+    uint32_t t0 = pc_cycles ? pc_cycles() : 0;
+    while (*status & 1) {
+        if (feed) feed(arg);
+        if (more) { more = pc_aead_busy_hook(first); first = 0; }
+    }
+    pc_aead_wait_cycles += (pc_cycles ? pc_cycles() : 0) - t0; pc_aead_waits++;
 }
 
 /* Bytes [off, off + n) of the virtual buffer, from its pieces. */
@@ -68,6 +78,8 @@ static void sg_feed_init(sg_feed_t *f, volatile uint32_t *csr, int r_addr, int r
     for (f->i = 0; f->i < sg.n && off >= sg.p[f->i].n; f->i++) off -= sg.p[f->i].n;
     f->off = off;
 }
+static void sg_feed(sg_feed_t *f);
+static void sg_feed_cb(void *f) { if (((sg_feed_t *)f)->left) sg_feed(f); }
 static void sg_feed(sg_feed_t *f) {
     while (f->left && f->i < sg.n && f->csr[f->r_space]) {
         const pc_piece_t *p = &sg.p[f->i++];
@@ -89,9 +101,7 @@ static void sg_cmd(sg_feed_t *f, int r_dst, int r_length, int r_control, int r_s
     f->csr[r_length] = len;
     f->csr[r_control] = control | (1u << 7);
     sg_feed(f);
-    busy_work(len);
-    while (f->csr[r_status] & 1)
-        if (f->left) sg_feed(f);
+    busy_wait(&f->csr[r_status], len, sg_feed_cb, f);
 }
 #endif
 
@@ -172,9 +182,7 @@ static inline void hw_dma_cmd(uint32_t op, const void *src, void *dst, uint32_t 
     hw_csr[PC_AEAD_REG_DST] = (uint32_t)(uintptr_t)dst;
     hw_csr[PC_AEAD_REG_LENGTH] = len;
     hw_csr[PC_AEAD_REG_CONTROL] = op | (decrypt << 4);
-    busy_work(len);
-    while (hw_csr[PC_AEAD_REG_STATUS] & 1)
-        ;
+    busy_wait(&hw_csr[PC_AEAD_REG_STATUS], len, NULL, NULL);
 }
 static uint32_t bounce[(65536 + 64) / 4];   /* For unaligned buffers. */
 static uint32_t small_bounce[16];           /* Tiny unaligned buffers (e.g. 2-byte SS length). */
@@ -187,10 +195,12 @@ static inline uint32_t ld32(const uint8_t *p) {
 
 static void hw_load_key_nonce(const uint8_t *key, const uint8_t *nonce) {
     uint32_t k[8];
-    memcpy(k, key, 32);
-    if (!hw_key_valid || memcmp(k, hw_key, 32)) {
-        for (int i = 0; i < 8; i++) hw_csr[PC_AEAD_REG_KEY0 + i] = k[i];
-        memcpy(hw_key, k, 32);
+    const uint32_t *kw = (const uint32_t *)(const void *)key;
+    if ((uintptr_t)key & 3) { memcpy(k, key, 32); kw = k; }   /* (Aligned: compared in place.) */
+    uint32_t d = !hw_key_valid;
+    for (int i = 0; i < 8; i++) d |= kw[i] ^ hw_key[i];
+    if (d) {
+        for (int i = 0; i < 8; i++) hw_csr[PC_AEAD_REG_KEY0 + i] = hw_key[i] = kw[i];
         hw_key_valid = 1;
     }
     for (int i = 0; i < 3; i++) hw_csr[PC_AEAD_REG_NONCE0 + i] = ld32(nonce + 4 * i);
@@ -337,18 +347,19 @@ static inline void ag_cmd(uint32_t ctl, const void *src, void *dst, uint32_t len
     ag_csr[PC_AESGCM_REG_DST] = (uint32_t)(uintptr_t)dst;
     ag_csr[PC_AESGCM_REG_LENGTH] = len;
     ag_csr[PC_AESGCM_REG_CONTROL] = ctl;
-    busy_work(len);
-    while (ag_csr[PC_AESGCM_REG_STATUS] & 1)
-        ;
+    busy_wait(&ag_csr[PC_AESGCM_REG_STATUS], len, NULL, NULL);
 }
 
 static void ag_run(const uint8_t *key, size_t klen, const uint8_t *nonce, const uint8_t *ad, size_t adlen,
                    const uint8_t *in, size_t len, uint8_t *out, uint8_t *tag, int decrypt) {
-    uint32_t k[8] = {0}, k256 = klen == 32 ? 1u << 6 : 0;
-    memcpy(k, key, klen);
-    if (ag_klen != klen || memcmp(k, ag_key, klen)) {
-        for (size_t i = 0; i < klen / 4; i++) ag_csr[PC_AESGCM_REG_KEY0 + i] = k[i];
-        memcpy(ag_key, k, klen); ag_klen = klen;
+    uint32_t k[8], k256 = klen == 32 ? 1u << 6 : 0;
+    const uint32_t *kw = (const uint32_t *)(const void *)key;
+    if ((uintptr_t)key & 3) { memcpy(k, key, klen); kw = k; }   /* (Aligned: compared in place.) */
+    uint32_t d = ag_klen != klen;
+    for (size_t i = 0; i < klen / 4; i++) d |= kw[i] ^ ag_key[i];
+    if (d) {
+        for (size_t i = 0; i < klen / 4; i++) ag_csr[PC_AESGCM_REG_KEY0 + i] = ag_key[i] = kw[i];
+        ag_klen = klen;
     }
     for (int i = 0; i < 3; i++) ag_csr[PC_AESGCM_REG_NONCE0 + i] = ld32(nonce + 4 * i);
     if (sg.buf) sg_fill(ad, adlen);

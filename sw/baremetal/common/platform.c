@@ -144,7 +144,9 @@ void pc_free(void *p) {
     slab_t *s = (slab_t *)b->next;
     *(void **)p = s->free; s->free = p;
     if (!s->nfree++) slab_link(s);
-    if (s->nfree == s->total) {                      /* Whole slab free: back to the large pool. */
+    if (s->nfree == s->total && (partial[s->cls] != s || s->next)) {
+        /* Whole slab free: back to the large pool, unless it is the class's only one with free
+         * blocks (else one block allocated and freed over and over builds a slab each time). */
         slab_unlink(s);
         small_bytes -= SLAB_SIZE;
         large_free_blk((blk_t *)s - 1);
@@ -266,9 +268,12 @@ void pc_random(uint8_t *buf, size_t len) {
     rng_ctr += (uint32_t)((len + 63) / 64);
 }
 
-/* LiteX's reduced libc has no memcmp. */
+/* LiteX's reduced libc has no memcmp. Word by word while both are aligned (the crypto drivers
+ * compare 16-32 byte keys before every operation). */
 int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = a, *y = b;
+    if ((((uintptr_t)x | (uintptr_t)y) & 3) == 0)
+        while (n >= 4 && *(const uint32_t *)x == *(const uint32_t *)y) { x += 4; y += 4; n -= 4; }
     for (size_t i = 0; i < n; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
 }
@@ -309,6 +314,9 @@ char *strtok(char *s, const char *delim) {
     if (*s) { *s = 0; save = s + 1; } else save = NULL;
     return tok;
 }
+
+#undef memcpy                           /* (i9_builtins.h) */
+#undef memset
 
 /* Word-wise memcpy/memset: LiteX's size-optimized libc copies byte by byte. Buffers with
  * different alignments (frequent: SS chunks of any length, 2-byte Ethernet/IP offsets) are copied

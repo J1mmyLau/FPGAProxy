@@ -27,7 +27,7 @@ from litex.build.sim import SimPlatform
 from litex.build.sim.config import SimConfig
 
 from litex.soc.interconnect import stream
-from litex.soc.interconnect.csr import CSRStorage
+from litex.soc.interconnect.csr import CSRStorage, CSRStatus
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.integration.builder import Builder
 from litex.soc.integration.common import get_mem_data
@@ -86,14 +86,32 @@ class SimEthPHY(LiteXModule):
             cd_rx.clk.eq(ClockSignal("sys")), cd_rx.rst.eq(ResetSignal("sys")),
         ]
 
+# XADC stand-in ------------------------------------------------------------------------------------
+
+def _xadc_raw_temp(c):
+    return int(round((c + 273.15) * 4096 / 503.975))
+
+class SimSystemMonitor(LiteXModule):
+    def __init__(self):
+        self.temperature = CSRStatus(12, description="Raw temperature (as the XADC's).")
+        self.vccint      = CSRStatus(12, reset=int(1.00 * 4096 / 3))
+        self.vccaux      = CSRStatus(12, reset=int(1.80 * 4096 / 3))
+        self.vccbram     = CSRStatus(12, reset=int(1.00 * 4096 / 3))
+        self.eoc         = CSRStatus()
+        self.eos         = CSRStatus()
+        self.sim_temperature = CSRStorage(12, reset=_xadc_raw_temp(45.0),
+            description="Simulation only: the raw temperature reported.")
+        self.comb += self.temperature.status.eq(self.sim_temperature.storage)
+
 # SimSoC -------------------------------------------------------------------------------------------
 
 class RouterSimSoC(SoCCore):
-    def __init__(self, ram_init=[], eth_tap=False, cpu="vexriscv", flash_init=None, with_natfast=True):
+    def __init__(self, ram_init=[], eth_tap=False, cpu="vexriscv", flash_init=None, with_natfast=True,
+                 vexii_extra=""):
         platform     = Platform()
         sys_clk_freq = int(100e6)  # Nominal, as the board: firmware timers map to the same cycle counts.
 
-        cpu_kwargs, _ = cpu_select.configure(cpu)
+        cpu_kwargs, _ = cpu_select.configure(cpu, vexii_extra)
         self.crg = CRG(platform.request("sys_clk"))
 
         SoCCore.__init__(self, platform, sys_clk_freq,
@@ -173,8 +191,12 @@ class RouterSimSoC(SoCCore):
                 ruledb_offset=0, ruledb_size=0x8000)
 
         # Hardware crypto and copy engine (same as the board).
-        common.add_crypto(self)
+        common.add_crypto(self, stats=True)
         common.add_dmacopy(self)
+
+        # XADC stand-in (no XADC primitive in Verilator): the same CSRs, the temperature taken from
+        # a register the firmware can set (control API, simulation builds only) to test throttling.
+        self.xadc = SimSystemMonitor()
 
         # LED (same CSR as the board, used by router-led).
         self.leds = LedChaser(pads=Signal(1), sys_clk_freq=sys_clk_freq)
@@ -192,6 +214,10 @@ def main():
     p.add_argument("--flash-init", default=None, help="Add the SPI flash, preloaded with this file (rule database).")
     p.add_argument("--flash",      action="store_true", help="Add the SPI flash (erased).")
     p.add_argument("--no-natfast", action="store_true", help="Without the NAT fast path between the MACs.")
+    p.add_argument("--vexii-extra", default="", help="More VexiiRiscv generator options (cache sizes...).")
+    p.add_argument("--dma-interleave", action="store_true", help="(Default.)")
+    p.add_argument("--no-dma-interleave", action="store_true",
+        help="DMA bus: one master at a time (default: the masters' bursts interleaved, as on the board).")
     args = p.parse_args()
 
     ram_init = []
@@ -204,8 +230,10 @@ def main():
         flash_init = list(open(args.flash_init, "rb").read())
     elif args.flash:
         flash_init = []
+    if not args.no_dma_interleave:
+        common.interleave_dma_bus()
     soc = RouterSimSoC(ram_init=ram_init, eth_tap=args.eth_tap, cpu=args.cpu, flash_init=flash_init,
-        with_natfast=not args.no_natfast)
+        with_natfast=not args.no_natfast, vexii_extra=args.vexii_extra)
     builder = Builder(soc,
         output_dir       = args.output_dir,
         csr_json         = os.path.join(args.output_dir, "csr.json"),

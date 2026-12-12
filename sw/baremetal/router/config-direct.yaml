@@ -1,0 +1,6 @@
+#i9cfg  fallback for a deployed router: a plain NAT router (every connection DIRECT), used when the
+#       configuration in SPI flash (0xF00000) is missing or invalid
+mode: rule
+fast-direct: true
+rules:
+  - MATCH,DIRECT

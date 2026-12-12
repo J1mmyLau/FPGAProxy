@@ -121,7 +121,10 @@ static void fe_invert(fe out, const fe z) {          /* z^(p-2) = z^(2^255 - 21)
     fe_mul(out, t1, t0);                              /* 2^255 - 21 */
 }
 
+int (*pc_x25519_hw)(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+
 void pc_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    if (pc_x25519_hw && pc_x25519_hw(out, scalar, point) == 0) return;
     uint8_t k[32];
     fe x1, x2, z2, x3, z3, a, aa, b, bb, e, c, d, da, cb, t;
     memcpy(k, scalar, 32);

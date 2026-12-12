@@ -73,6 +73,8 @@ void pc_hmac_sha512(const uint8_t *key, size_t klen, const uint8_t *m, size_t le
 
 /* X25519 (RFC 7748) ---------------------------------------------------------------------------- */
 void pc_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+/* Platform accelerator (NULL: none): 0 when it computed the result, else the software ladder runs. */
+extern int (*pc_x25519_hw)(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
 void pc_x25519_base(uint8_t out[32], const uint8_t scalar[32]);
 
 /* BLAKE3 (inputs <= 1024 bytes, outputs <= 32 bytes) -------------------------------------------- */
