@@ -88,6 +88,10 @@ void *pc_calloc(size_t n, size_t size);
 #ifndef LWIP_TCP_SACK_RECOVERY
 #define LWIP_TCP_SACK_RECOVERY      1
 #endif
+/* (lwip-patches/0012: an ACK SACKing new data counts as a duplicate ACK even while the receiver's
+ * window grows; early retransmit (RFC 5827) when fewer than 4 frames are in flight and nothing new
+ * waits: TCP_EARLY_RETRANSMIT; in recovery the window grows by a frame per duplicate ACK, not by an
+ * offloaded segment: TCP_SACK_FRAME_INFLATE. Both default 1.) */
 /* 100 ms slow timer: time-outs of 300 ms on a LAN (3 ticks: lwIP's floor), not 1.5 s. */
 #ifndef TCP_TMR_INTERVAL
 #define TCP_TMR_INTERVAL            50

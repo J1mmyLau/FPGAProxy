@@ -1,0 +1,78 @@
+diff -ruN e/src/core/tcp_in.c f/src/core/tcp_in.c
+--- e/src/core/tcp_in.c	2026-12-12 17:20:51
++++ f/src/core/tcp_in.c	2026-12-12 17:31:13
+@@ -134,6 +134,27 @@
+ static u8_t tcp_sack_mark(struct tcp_pcb *pcb);
+ static u8_t tcp_sack_resend(struct tcp_pcb *pcb, int n);
+ static void tcp_sack_fast(struct tcp_pcb *pcb);
++/* Window inflation per duplicate ACK in recovery: a frame (the ACKs come one per frame); 0: the pcb's
++ * MSS (with segmentation offload a segment of 11 frames, so 11 times the data that left). */
++#ifndef TCP_SACK_FRAME_INFLATE
++#define TCP_SACK_FRAME_INFLATE 1
++#endif
++#define TCP_SACK_INFLATE(pcb) (TCP_SACK_FRAME_INFLATE ? LWIP_MIN((pcb)->mss, TCP_MSS) : (pcb)->mss)
++/* Early retransmit (RFC 5827): with nothing new to send and fewer than 4 frames in flight, fewer
++ * than 3 duplicate ACKs can come (a loss near the end of a transfer, a response): the threshold is
++ * the frames in flight less one. TCP_EARLY_RETRANSMIT 0: always 3. */
++#ifndef TCP_EARLY_RETRANSMIT
++#define TCP_EARLY_RETRANSMIT 1
++#endif
++static u8_t
++tcp_dupthresh(struct tcp_pcb *pcb)
++{
++  u32_t frames = (pcb->snd_nxt - pcb->lastack + TCP_MSS - 1) / TCP_MSS;
++  if (TCP_EARLY_RETRANSMIT && pcb->unsent == NULL && frames < 4) {
++    return (u8_t)(frames > 1 ? frames - 1 : 1);
++  }
++  return 3;
++}
+ static void tcp_sack_lost(struct tcp_pcb *pcb);
+ #endif /* LWIP_TCP_SACK_RECOVERY */
+ 
+@@ -1248,7 +1269,10 @@
+  * Called from tcp_process().
+  */
+ #if LWIP_TCP_SACK_RECOVERY
+-/* Marks the unacked segments the segment's SACK blocks cover; raises sack_high. 1: new data SACKed. */
++/* Marks the unacked segments the segment's SACK blocks cover; raises sack_high. 1: new data SACKed
++ * (above sack_high, or a whole segment). Counting only whole segments missed losses: an offloaded
++ * segment is 11 frames, a receiver SACKs frame by frame and Linux grows its window with every ACK
++ * (so the window rule never made a duplicate ACK): 2 duplicate ACKs per loss, recovery by RTO. */
+ static u8_t
+ tcp_sack_mark(struct tcp_pcb *pcb)
+ {
+@@ -1265,6 +1289,7 @@
+     }
+     if (TCP_SEQ_GT(r, pcb->sack_high)) {
+       pcb->sack_high = r;
++      fresh = 1;                           /* (New data SACKed, RFC 6675: a duplicate ACK.) */
+     }
+     for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
+       u32_t s = lwip_ntohl(seg->tcphdr->seqno);
+@@ -1390,7 +1415,7 @@
+   if (pcb->ssthresh < (2U * pcb->mss)) {
+     pcb->ssthresh = 2 * pcb->mss;
+   }
+-  pcb->cwnd = pcb->ssthresh + 3 * pcb->mss;
++  pcb->cwnd = pcb->ssthresh + 3 * TCP_SACK_INFLATE(pcb);
+   if (pcb->nrtx < 0xFF) {
+     ++pcb->nrtx;
+   }
+@@ -1551,9 +1576,17 @@
+               }
+               if (pcb->dupacks > 3) {
+                 /* Inflate the congestion window */
++#if LWIP_TCP_SACK_RECOVERY
++                TCP_WND_INC(pcb->cwnd, TCP_SACK_INFLATE(pcb));
++#else
+                 TCP_WND_INC(pcb->cwnd, pcb->mss);
++#endif
+               }
++#if LWIP_TCP_SACK_RECOVERY
++              if (pcb->dupacks >= tcp_dupthresh(pcb)) {
++#else
+               if (pcb->dupacks >= 3) {
++#endif
+                 /* Do fast retransmit (checked via TF_INFR, not via dupacks count) */
+ #if LWIP_TCP_SACK_RECOVERY
+                 if (!(pcb->flags & TF_INFR) && (pcb->flags & TF_SACK) &&

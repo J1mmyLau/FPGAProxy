@@ -251,6 +251,12 @@ loss_tests() {
             match ip $3 $4 0xffff match u16 0x0400 0xfc00 at 2 action gact pass random determ drop 50
     }
     loss_round() {  # loss_round <whose segments>: the four transfers.
+        local caps=""
+        if [ -n "${E2E_CAP:-}" ]; then   # TCP headers on both TAPs: /out/cap-<round>-{lan,wan}.txt
+            python3 /w/sw/proxy/test/tcpcap.py tap0 /out/cap-$2-lan.txt & caps="$!"
+            W_ python3 /w/sw/proxy/test/tcpcap.py tap1 /out/cap-$2-wan.txt & caps="$caps $!"
+            sleep 1
+        fi
         t=$($C -w '%{time_total}' -o $W/blob.l1 http://10.0.0.1/blob)
         cmp -s www/blob $W/blob.l1 && ok "loss 2% of $1: ${MB} MB download DIRECT intact (${t} s real time)" || bad "loss ($1): DIRECT download"
         t=$($C -w '%{time_total}' -o $W/blob.l2 http://203.0.113.10/blob -H "Host: 10.0.0.1")
@@ -259,6 +265,7 @@ loss_tests() {
         [ "${r% *}" = "$m" ] && ok "loss 2% of $1: ${MB} MB upload DIRECT (md5 verified, ${r#* } s real time)" || bad "loss ($1): DIRECT upload: '$r'"
         r=$($C -w ' %{time_total}' -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1")
         [ "${r% *}" = "$m" ] && ok "loss 2% of $1: ${MB} MB upload through ss1 (md5 verified, ${r#* } s real time)" || bad "loss ($1): ss1 upload: '$r'"
+        [ -n "$caps" ] && kill $caps
         echo "    segments dropped: LAN $(tc -s filter show dev tap0 $2 | grep -o 'dropped [0-9]*' | head -1), WAN $(W_ tc -s filter show dev tap1 $2 | grep -o 'dropped [0-9]*' | tr '\n' ' ')"
     }
     tc qdisc add dev tap0 clsact; W_ tc qdisc add dev tap1 clsact

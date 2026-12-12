@@ -712,6 +712,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | RX 复制（memcpy）占约 20% CPU | 零拷贝缓冲被 lwIP 队列占着，空闲缓冲低于保留线后只能复制 | WAN 512 → 1024 个缓冲（索引 FIFO 放进 BRAM），保留线 50% |
 | 发包路径占约 15% CPU | GSO 每帧都要拷头部模板进槽、重算校验和，并写 5–7 次 CSR | 硬件 TSO（10.2） |
 | 107.69 MHz 的比特流起不来 | LiteX MMCM 求解器让 sys（107.30）和 SDRAM（108.52）时钟用了不同的分频 | `_CRG` 强制两者同一整数分频（README「LiteX MMCM 的坑」） |
+| 路由器作为发送方时，2% 丢包就让 1 MB 传输从 30 ms 变成 0.3–1 s | 补丁 0008 只在整个 GSO 段（11 帧）都被 SACK 时才算重复 ACK；Linux 接收端每个 ACK 都调大窗口，「窗口不变」也不成立；尾部丢包凑不满 3 个重复 ACK | 补丁 0012：SACK 右沿前进即算重复 ACK，Early Retransmit，恢复期间按帧增窗；回到 31–41 ms |
 
 ### 10.2 新硬件
 
@@ -776,7 +777,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | `sim/` | Verilator 仿真 SoC、SPI NOR Flash 模型 | 约 800 行 |
 | `sw/baremetal/router/` | 裸机路由固件：主循环、网卡驱动、DHCP、DNS、代理引擎、UDP 代理、TCP NAT、ICMP NAT、控制 API、Flash | 约 3,800 行 C |
 | `sw/baremetal/common/` | 平台层：分配器、memcpy 分流、时间 | 约 400 行 |
-| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×11 | — |
+| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×12 | — |
 | `sw/proxy/core/` | proxy-core：密码学、AEAD 后端、协议插件、配置 / 规则 / 规则数据库 / 嗅探 | 约 3,800 行 C |
 | `sw/proxy/test/` | 主机单元测试、Linux 端到端、仿真端到端 | 约 1,500 行 |
 | `sw/proxy/linux/`、`sw/buildroot/`、`sw/bootimg/`、`sw/dts/` | Linux 版：`proxyd`、Buildroot 外部树、加载器、设备树 | — |

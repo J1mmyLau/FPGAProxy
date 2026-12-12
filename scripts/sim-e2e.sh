@@ -34,7 +34,7 @@ mkdir -p build/e2e-out && chmod 777 build/e2e-out
 # side, all confined to this throw-away container.
 docker run --rm --name "i9e2e-$$" --cap-add NET_ADMIN --cap-add SYS_ADMIN \
     --security-opt apparmor=unconfined --security-opt seccomp=unconfined --device /dev/net/tun \
-    -e E2E_GDB="${E2E_GDB:-}" -e E2E_CPU="${CPU}" -e E2E_TAG="${E2E_TAG:-}" -v "${ROOT}:/w:ro" -v "${ROOT}/build/e2e-out:/out" \
+    -e E2E_GDB="${E2E_GDB:-}" -e E2E_CAP="${E2E_CAP:-}" -e E2E_CPU="${CPU}" -e E2E_TAG="${E2E_TAG:-}" -v "${ROOT}:/w:ro" -v "${ROOT}/build/e2e-out:/out" \
     fpga-linux-test:latest bash -c 'cp /w/sw/proxy/test/sim_e2e_inner.sh /tmp/inner.sh && exec bash /tmp/inner.sh "$@"' \
     inner "${E2E_MB:-1}" "${E2E_CONNS:-1000}" "${E2E_ONLY:-}"
 rc=$?
