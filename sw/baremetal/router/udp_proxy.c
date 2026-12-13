@@ -112,7 +112,10 @@ static void flow_unlink(uflow_t *f) {
         if (*pp == f) { *pp = f->hnext; break; }
     for (uflow_t **pp = &flows; *pp; pp = &(*pp)->next)
         if (*pp == f) { *pp = f->next; break; }
-    if (f->sess) pc_free(f->sess);
+    if (f->sess) {
+        if (f->kind == U_STREAM) pc_sess_fini(f->gen->cfg->outbounds[f->target].proto, f->sess);
+        pc_free(f->sess);
+    }
     cfg_release(f->gen);
     pc_free(f);
     n_flows--;

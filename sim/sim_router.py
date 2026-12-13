@@ -155,6 +155,7 @@ class RouterSimSoC(SoCCore):
         common.add_eth(self, 0, self.ethphy,  "ethphy_eth",  with_timing_constraints=False, fastpath=True)
         common.add_eth(self, 1, self.ethphy1, "ethphy1_eth", with_timing_constraints=False, fastpath=True)
         common.add_natfast(self, enable=with_natfast)
+        common.add_port_swap(self)
         if not eth_tap:
             self.comb += [
                 self.ethphy.sink.connect(self.ethphy1.source),
@@ -200,6 +201,8 @@ class RouterSimSoC(SoCCore):
 
         # LED (same CSR as the board, used by router-led).
         self.leds = LedChaser(pads=Signal(1), sys_clk_freq=sys_clk_freq)
+        common.add_status_leds(self, Signal(8))
+        common.add_keys(self)
 
 def main():
     p = argparse.ArgumentParser(description="i9plus router SoC simulation.")
@@ -218,7 +221,14 @@ def main():
     p.add_argument("--dma-interleave", action="store_true", help="(Default.)")
     p.add_argument("--no-dma-interleave", action="store_true",
         help="DMA bus: one master at a time (default: the masters' bursts interleaved, as on the board).")
+    p.add_argument("--sha256",     action="store_true", help="With the SHA-256 compression engine (not in the board build).")
+    p.add_argument("--eth-tap-swap", action="store_true", help="PHY 0 on tap1 (WAN), PHY 1 on tap0 (LAN).")
+    p.add_argument("--no-port-swap", action="store_true", help="Without the port swap crossbar.")
     args = p.parse_args()
+    if args.sha256:
+        common.WITH_SHA256 = True
+    if args.no_port_swap:
+        common.WITH_PORT_SWAP = False
 
     ram_init = []
     if args.ram_init:
@@ -244,9 +254,10 @@ def main():
     sim_config = SimConfig()
     sim_config.add_clocker("sys_clk", freq_hz=100e6)
     sim_config.add_module("serial2console", "serial")
-    if args.eth_tap:
-        sim_config.add_module("ethernet", ("eth", 0), args={"interface": "tap0", "ip": "192.168.10.100"})
-        sim_config.add_module("ethernet", ("eth", 1), args={"interface": "tap1", "ip": "10.0.0.1"})
+    if args.eth_tap:          # (--eth-tap-swap: the cables the other way round, PHY 0 on the WAN side.)
+        taps = [("tap0", "192.168.10.100"), ("tap1", "10.0.0.1")][::-1 if args.eth_tap_swap else 1]
+        sim_config.add_module("ethernet", ("eth", 0), args={"interface": taps[0][0], "ip": taps[0][1]})
+        sim_config.add_module("ethernet", ("eth", 1), args={"interface": taps[1][0], "ip": taps[1][1]})
 
     builder.build(
         sim_config  = sim_config,

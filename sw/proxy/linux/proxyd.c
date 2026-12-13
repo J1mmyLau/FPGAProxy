@@ -142,6 +142,7 @@ static void conn_reap(void) {
         conn_t *c = *p;
         if (!c->dead) { p = &c->next; continue; }
         *p = c->next;
+        if (c->sess) pc_sess_fini(c->proto, c->sess);
         free(c->sess);
         free(c->rbuf);
         free(c);
@@ -415,8 +416,9 @@ int main(int argc, char **argv) {
         conn_reap();
         if (dump_stats) {
             dump_stats = 0;
-            logm("proxyd: conns %lu (active %lu, rejected %lu), up %lu B, down %lu B",
-                 n_conns, n_active, n_rejected, bytes_up, bytes_down);
+            logm("proxyd: conns %lu (active %lu, rejected %lu), up %lu B, down %lu B, vless vision direct up %lu down %lu",
+                 n_conns, n_active, n_rejected, bytes_up, bytes_down,
+                 (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1]);
         }
     }
 }

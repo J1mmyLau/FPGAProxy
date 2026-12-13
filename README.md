@@ -87,6 +87,20 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
   （2^255 = 19）流水级；寄存器堆 512×17 用一块 RAMB18；Montgomery 阶梯由微码执行，按标量位映射槽号完成交换，
   恒定时间。一次标量乘固定 272869 周期，100 MHz 下 2.8 ms，软件实现要 65 ms，快 23 倍。固件开机先跑 RFC 7748
   向量和软件对拍做自检，通过后 `pc_x25519()` 才改走硬件（`/version` 里有 `x25519` 字段）。
+* **SHA-256 压缩引擎**（`hw/crypto/sha256.py`，可选，构建时加 `--sha256`）：每拍一轮，一块 65 拍
+  （软件约 5961 周期，仿真里固件实测 878 周期/块，含 CSR 装载）；状态和消息字移位装入，最后的加法由软件做。
+  只多约 360 个 LUT，但 107.5 MHz 下带上它的 SoC 时序不收敛：27 种实现（布局、opt、布线后 phys_opt、
+  增量、综合选项）最好 WNS −0.063 ns，最差路径都在 CPU 内。所以**生产比特流不带**。
+  固件开机检测到它就做自检并改走硬件（`/version` 的 `sha256` 字段），否则用软件。
+  仿真里 VLESS 1 MB 下载 / 上传（含握手）的总周期少 5.4% / 11.8%。
+* **网口交叉开关**（`hw/ethdma.py` `PortSwap`，CSR `ethswap`）：两个 PHY 的 MAC 核（sys 时钟一侧）与
+  两套 DMA 之间的 2×2 开关。ethdma0 永远是 LAN、ethdma1 永远是 WAN（两者的缓冲数、FIFO 大小和 NAT 快路径的方向都不同），
+  开关决定哪个 PHY 接在哪套 DMA 后面，所以网线怎么插都是满性能。由固件设置（见固件一节的「网口角色」），
+  `--no-port-swap` 去掉。单测 `hw/test_portswap.py`。
+* **状态灯**（`common.add_status_leds`，CSR `statled`）：大猪蹄子 XI050B4 底板上的 4 颗蓝灯和两个 RJ45 的绿/黄灯
+  （引脚见 `hw/i9plus_platform.py`，来自厂商例程 [BigPig-Bro/xilinx](https://github.com/BigPig-Bro/xilinx)，低电平点亮）。
+  PHY 自己的 LED 脚没有引出，灯由固件按 MDIO 链路状态和帧计数每 100 ms 刷新。同一选项下还有底板的 4 个按键
+  （`add_keys`，CSR `keys`，两级同步，固件消抖）。别的底板用 `--no-status-leds` 去掉。
 * **DMA 总线交织**：10 个 DMA 主设备（两口收发、两个加密引擎的读写、拷贝引擎）经 LiteX `AXIArbiter` 的
   interleave 模式共享一致性 DMA 口。AR/AW 按请求仲裁，响应按 ID 送回，不必等一个主设备的请求全部返回才换下一个。
 * **温度监控**：XADC（`S7SystemMonitor`），ADCCLK 分频按系统时钟计算（≤ 26 MHz）。
@@ -96,7 +110,7 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
 * 每个加速器都有 Migen 单元测试（随机总线延迟的 AXI 存储模型 + 突发规则检查 + 逐字节比对）：
   `hw/test_ethdma.py`、`hw/test_dmacopy.py`、`hw/test_natfast.py`（各类帧 × 随机间隔/背压/流表改写，
   逐字节对照 Python 参考的改写结果和计数）、`hw/crypto/test_chacha20poly1305_dma.py`、
-  `hw/crypto/test_aesgcm_dma.py`（随机源/目的/AAD 字节偏移、原地操作、随机切成 1–16 段的分散源，
+  `hw/crypto/test_aesgcm_dma.py`（随机源/目的/AAD 字节偏移、AAD 0–599 字节、原地操作、随机切成 1–16 段的分散源，
   检查目的地址前后字节不被改写）。
 
 Vivado 2022.2 实现结果（xc7a50tfgg484-1，时序满足）：
@@ -109,6 +123,10 @@ Vivado 2022.2 实现结果（xc7a50tfgg484-1，时序满足）：
 | 上一行 + SPI Flash 主控（固件擦写 Flash） | 21877 (67%) | 19882 | 61.5/75 | 24 | +0.085 ns |
 | + TSO、WAN 1024 缓冲、DMA 交织、X25519、DSP 化加法、XADC（100 MHz 串口版） | 27865 (85.5%) | 22718 | 73.5/75 | 75 | +0.094 ns |
 | **同上，107.5 MHz**（place 策略 `AltSpreadLogic_medium`） | 27303 (83.8%) | 22765 | 74/75 | 75 | +0.008 ns |
+| 同上 + SHA-256 引擎（`--sha256`，未采用） | 27665 (84.9%) | — | 74/75 | 75 | −0.063 ns |
+| 107.5 MHz + 网口交叉开关（place 策略 `Explore`） | 27020 (82.9%) | 22620 | 74/75 | 75 | +0.088 ns |
+| **上一行 + 状态灯 + 按键**（`AltSpreadLogic_low` + 布线后优化，采用） | 27454 (84.2%) | 22672 | 74/75 | 75 | +0.004 ns |
+| 上一行 + SHA-256 引擎（8 种策略最好） | — | — | 74/75 | 75 | −0.257 ns |
 
 AES 引擎的 S 盒地址来自寄存器，Vivado 把其中一部分放进了 BRAM（+5 块）。最差路径一直在 VexiiRiscv 内部：
 late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的地址，共 14–16 级，约 2/3 是布线；与各加速器无关。
@@ -142,6 +160,13 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
     * 在途不足 4 帧时做 Early Retransmit（RFC 5827）；
     * 恢复期间的窗口按帧增长。
     * 仿真里 2% 丢包的 1 MB 传输从 320–584 ms 回到 31–41 ms。
+  * 0013：Tail Loss Probe（RFC 8985 第 7 节的简化版）：
+    * 一轮的最后几帧丢了时没有重复 ACK，原来只能等重传超时。新连接的 RTT 估计从 3 s 起步，
+      第一次超时约 2 s，所以短响应（网页小文件、API）一丢尾巴就卡 2 s；
+    * 累计 ACK 在 PTO（2 × SRTT，至少 50 ms；在途只有一帧时再加 40 ms 延迟 ACK）内不动，就重发最后一帧的数据
+      （带 FIN 的照带；单独的 FIN 连同它前面的数据一起发），每轮只发一次；
+    * 恢复期内也发（lwIP 没有 RACK：空洞补完、尾巴也丢了的情况原来同样等超时）；
+    * 毫秒级 SRTT 借用 lwIP 已有的 RTT 采样点（lwIP 自己的单位是 100 ms 一格）；`TCP_TLP=0` 关闭。
 * **proxy-core**（`sw/proxy/core`，与 Linux 版共用的可移植 C 库）：
   * 可插拔协议接口 `pc_proto.h`：协议只是编解码器，不做 I/O、**不持有数据缓冲区**（会话几百字节）；
     下行按"步"在调用方的缓冲区里就地解码，会话可快照/恢复（发送队列满时撤销一次编解码）。
@@ -152,12 +177,30 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
     | `ss` | chacha20-ietf-poly1305、aes-128-gcm、aes-256-gcm；`plugin: obfs`（simple-obfs http） | ✓ | ✓（UDP 中继） |
     | `ss` | 2022-blake3-aes-128-gcm / aes-256-gcm / chacha20-poly1305（单用户） | ✓ | ✓ |
     | `vmess` | AEAD 头（alterId 0）；cipher auto / aes-128-gcm / chacha20-poly1305 / none / zero | ✓ | ✓（走 TCP 流） |
+    | `vless` | REALITY（TLS 1.3，`flow` 为空或 `xtls-rprx-vision`）：握手的 X25519 在引擎上，记录层 AES-128/256-GCM、ChaCha20-Poly1305 走 AEAD 引擎；Vision 内层是 TLS 1.3 时握手后直接转发 | ✓ | — |
     | `socks5` | 可选用户名密码 | ✓ | — |
     | `http` | CONNECT，可选 Basic 认证 | ✓ | — |
 
     VMess 和 SS 2022 带时间戳：固件用 SNTP 对时（`ntp-server`，默认 pool.ntp.org），对时前不建这两种会话。
-    TLS 类（Trojan、VLESS、vmess+tls/ws）还没有：需要 TLS 1.3 客户端（记录层可用现有 AEAD 引擎，握手可用 X25519 引擎）。
-  * 密码学：ChaCha20-Poly1305、AES-GCM（软件 / FPGA 引擎，自动选择）、X25519（软件 / FPGA 引擎）、SHA-1/256、HMAC/HKDF、BLAKE3、
+  * **VLESS + REALITY**（`proto_vless.c`）：自带 TLS 1.3 客户端。
+    * ClientHello 仿 Chrome：GREASE、扩展顺序随机、ECH GREASE、X25519 密钥交换。
+    * REALITY 认证放在 session id 里：AES-256-GCM 封装版本、时间和 short id，密钥由 X25519 与服务端公钥协商、再经 HKDF 得到。
+    * 服务端证书只认 REALITY 的 ed25519 证书：签名位是 HMAC-SHA512(AuthKey, 公钥)；被转给真网站（密钥不对、被探测）时校验失败、断开。
+    * 加密套件跟随服务端模仿的真网站：TLS_AES_128_GCM_SHA256 / TLS_AES_256_GCM_SHA384 / TLS_CHACHA20_POLY1305_SHA256 都支持。
+    * 每条连接 3 次 X25519 都在引擎上（每次约 2.6 ms，软件要 60 ms）。
+      * 其中 2 次由主循环提前算好：引擎异步计算，主循环每轮只读一次忙标志，照常转发。
+      * 建连时只剩与服务端临时公钥那一次，这次计算期间照常收包。
+    * 握手的其余部分：HMAC 密钥状态复用，ClientHello 等服务端选定哈希后只算一种，REALITY session id 的 AES-256-GCM（AAD 是整个 ClientHello）走引擎。
+    * **XTLS Vision**（`flow: xtls-rprx-vision`），规则与 sing-box / Xray-core 逐字节一致：
+      * 请求的 addons 带 flow；每个方向的头几个包装进填充帧：首帧带 UUID，之后每帧是命令、内容长度、填充长度、内容、填充。
+        内层握手的小包补到 900–1399 字节，其余填 0–255 字节，用来隐藏内层 TLS 握手的长度特征。
+      * 从回来的 ServerHello 判断内层是不是 TLS 1.3（supported_versions、加密套件不是 CCM_8）。
+        是的话，该方向第一个应用数据记录用命令 2（direct）发出，之后这个方向的字节直接写到 TCP 上，不再套 REALITY 记录。
+        这些字节本来就是 TLS 密文；固件里这条连接改走直通路径，完全不经 AEAD。
+      * 内层不是 TLS 1.3（明文、TLS 1.2）时，填充几个包后用命令 1 结束，之后按普通 VLESS 走。
+      * 统计行 `vless vision: N connections went direct (raw) upstream, M downstream`。
+    * 不支持：UDP、证书链校验（所以没有普通 TLS 的 Trojan / vmess+tls）。
+  * 密码学：ChaCha20-Poly1305、AES-GCM（软件 / FPGA 引擎，自动选择）、X25519（软件 / FPGA 引擎）、SHA-1/256/384/512、HMAC/HKDF、TLS 1.3 密钥派生、BLAKE3、
     SHAKE128、XChaCha20（HChaCha20）、MD5、CRC32、FNV-1a，全部对照公开向量或 Python 参考实现测试。
   * mihomo 风格 YAML 子集配置、规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH →
     代理名 / DIRECT / REJECT）、**TLS SNI / HTTP Host 嗅探**（按域名发给代理服务器，避开本地 DNS 污染）。
@@ -177,6 +220,34 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
   * 硬件 NAT 快路径不受影响。
 * LAN：192.168.10.1/24，DHCP 服务（.100–.199），DNS 中继（发往任意地址的 53 端口也会被劫持并以原地址应答）。
 * WAN：DHCP 客户端，或配置里写静态地址。
+* **指示灯**（`main.c` `led_tick`，每 100 ms）：
+  * 核心板绿灯 D2：心跳（1 Hz，固件在跑）；
+  * 蓝灯 LED0：联网——灭：两个口都没插线；快闪：正在判断哪个口接上游；慢闪：WAN 没拿到地址；常亮：已联网；
+  * 蓝灯 LED1 / LED2：WAN / LAN 口（跟着对调走），链路通常亮，有流量时闪；
+  * 蓝灯 LED3：代理，有代理连接时亮，代理在传数据时闪；
+  * RJ45 绿灯：该口链路，有流量时闪；黄灯：千兆连接。
+  * 流量包括经 CPU 的帧和硬件 NAT 快路径转发的帧。
+  * 按键执行了一个动作时，4 颗蓝灯一起亮 0.3 s；切到全部直连时 LED3 灭。
+* **按键**（`keys.c`，短按 < 1.5 s）：
+
+  | 按键 | 短按 | 长按 |
+  |---|---|---|
+  | SW0 | 规则模式 ↔ 全部直连 | — |
+  | SW1 | 主代理组（名为 PROXY 的 select 组，否则第一个 select 组）换下一个成员 | 回到第一个成员 |
+  | SW2 | 重新判断哪个口接上游 | 手动对调两个口（之后不再自动判断，直到网线重插或再短按 SW2） |
+  | SW3 | — | 按住 3 s 重启；**开机时按住**：安全模式，用内置的全直连配置（Flash 里的配置保留不动） |
+
+  * 动作会打印在控制台（`keys: ...`），`GET /keys` 显示最近一次。
+  * 安全模式下内置配置没有 `secret`，控制接口不需要口令（只在 LAN 上），可以直接 `PUT /configs` 写回正确的配置。
+* **网口角色**（`portdet.c`）：两个口哪个接上游都行。
+  * 开机时（以及运行中某个口的链路重新连上时），在 LAN 一侧每 2 s 发一个 DHCP DISCOVER（静态 WAN 时改为对网关的 ARP 探测）。
+  * LAN 一侧有应答，说明线插反了：设交叉开关对调两个 PHY，WAN 重新开始 DHCP。
+  * WAN 收到 DHCP OFFER（静态 WAN：网关回 ARP）即确认角色；两边 60 s 都没有上游应答时，按现状把 LAN 当 LAN。
+  * 角色确认之前 LAN 的 DHCP 服务不应答，免得插反时给上游网络里的设备发地址。
+  * 运行中 LAN 一侧出现别的 DHCP 服务器的应答，也会重新检测。
+  * 结果见控制台 `ports:` 行和 `/version` 的 `ports` 字段。
+  * WAN 有了地址而时间还没对上时立即重发 SNTP 请求（开机第一个请求在拿到 DHCP 地址之前，或插反时从错的口发出去了）。
+  * PHY 链路改为每秒读一个 PHY 的状态寄存器（原来每 10 s 连读两个 PHY 的三个寄存器，MDIO 每读一次阻塞约 0.6 ms）。
 * **UDP**（`udp_proxy.c`）：按 LAN 源端口建流，按规则分流——直连走 NAT（每个 LAN 端口一个 WAN 端口，
   全锥形）；`ss` 走服务器的 UDP 端口；`vmess` 每个（源，目的）一条 TCP 流、每个数据报一个 chunk。
   只有配置了 `udp: true` 的代理才转发 UDP（同 mihomo）。回包以 LAN 主机原来发往的地址为源。
@@ -265,6 +336,43 @@ rules:
    curl -H "$H" -X DELETE http://192.168.10.1:9090/connections           # 断开全部（让新规则作用于所有连接）
    ```
 
+### VLESS + REALITY 服务端
+
+在 VPS 上装 Xray（或 sing-box），可以和已有的 Shadowsocks 共存（用另一个端口，一般用 443）：
+
+1. 生成参数（Xray 自带命令）：
+   * `xray uuid` 得到 UUID；
+   * `xray x25519` 得到私钥和公钥（新版 Xray 把公钥那行叫 `Password`）；
+   * `openssl rand -hex 8` 得到 short id。
+2. 选一个伪装网站作为 `dest` / `serverNames`：境外、支持 TLS 1.3 + X25519 + HTTP/2、离 VPS 近，不要选 CDN 后面会被墙的。
+   可以先用 `xray tls ping <域名>` 看它是否支持 TLS 1.3 和 X25519。
+3. 服务端配置：
+
+   ```json
+   {"log": {"loglevel": "warning"},
+    "inbounds": [{"listen": "0.0.0.0", "port": 443, "protocol": "vless",
+      "settings": {"clients": [{"id": "<UUID>", "flow": "xtls-rprx-vision"}], "decryption": "none"},
+      "streamSettings": {"network": "tcp", "security": "reality",
+        "realitySettings": {"dest": "<伪装网站>:443", "serverNames": ["<伪装网站>"],
+                            "privateKey": "<私钥>", "shortIds": ["<short id>"]}}}],
+    "outbounds": [{"protocol": "freedom"}]}
+   ```
+
+   `flow` 用 `xtls-rprx-vision`（推荐：HTTPS 这类内层是 TLS 1.3 的流量握手后直接转发，路由器不再加解密），
+   也可以为空（普通 VLESS）。两端必须一致：服务端按用户检查 flow，不一致就拒绝。
+4. 路由器配置（mihomo 格式，Surge 没有 VLESS，要手写）：
+
+   ```yaml
+   - {name: vps-vless, type: vless, server: <VPS 地址>, port: 443, uuid: <UUID>, tls: true,
+      flow: xtls-rprx-vision, servername: <伪装网站>, reality-opts: {public-key: <公钥>, short-id: <short id>}}
+   ```
+
+   * `client-fingerprint` 写不写都行：固件只有一种 Chrome 风格的 ClientHello。
+   * 配置由 `surge_router.py` 生成时，把这一行放进 keep.json 的 `extra_proxies`：
+     `{"vps-vless": {"line": "{name: vps-vless, ...}", "groups": ["PROXY", "AI"]}}`。
+     重新生成时会保留它，并加进这些 select 分组。
+   * 公钥或 short id 不对时，服务端会把连接转给伪装网站，固件校验证书失败后断开，不会把流量发给别人。
+
 ### 规则与规则数据库
 
 规则按 mihomo 语义"第一条命中"，但不再逐条比较：精确域名、域名后缀、IP-CIDR 前缀分别建哈希索引，
@@ -301,6 +409,7 @@ scripts/surge_router.py ~/Library/Application\ Support/Surge/Profiles/<配置>.c
   * PROCESS-NAME、URL-REGEX、IP-CIDR6 丢弃，并报告数量。
 * **分组**：
   * select 组变成它的当前选择（逐层展开）；`keep.json` 里列出的组保留为路由器分组，可通过控制接口切换。
+  * Surge 表达不了的出站（如 VLESS + REALITY）写在 `keep.json` 的 `extra_proxies` 里，加进指定的 select 分组。
   * url-test / fallback 组保留原类型，成员只留路由器有的节点。
   * 订阅里每个地区挑几个 1x 节点，组成地区 url-test 组。
   * 带 `underlying-proxy` 的代理变成代理链。
@@ -382,6 +491,7 @@ SS 路径上 `memcpy` 原来占 CPU 采样的约 11%，现在不再出现；剩�
 | Shadowsocks aes-256-gcm | 244.5 / 232.3 |
 | VMess chacha20-poly1305 | 178.3 / — |
 | VMess aes-128-gcm | 203.9 / — |
+| VLESS + REALITY（下载 AES-128-GCM / 上传 ChaCha20，含握手） | 186 / 157（完整回归；上传单跑 212） |
 | 直连（经代理终结） | 326.5 |
 | 直连 NAT | 741 / 750 |
 
@@ -410,26 +520,28 @@ hw/sdrphy.py                 板级 SDR SDRAM PHY（IOB 打包 + 可调读采拍
 hw/cpu_select.py             两种 CPU 的配置
 hw/common.py                 内存布局、SDRAM（RMW）、以太网/加密/拷贝引擎接入、memguard
 hw/axidma.py                 AXI 突发读/写主设备（各 DMA 引擎共用）
-hw/ethdma.py                 以太网 MAC + DMA + 校验和卸载（test_ethdma.py）
+hw/ethdma.py                 以太网 MAC + DMA + 校验和卸载（test_ethdma.py）、网口交叉开关 PortSwap（test_portswap.py）
 hw/dmacopy.py                DMA 拷贝引擎（test_dmacopy.py）
 hw/natfast.py                NAT 快路径：硬件 TCP 流表 + 改写转发（test_natfast.py）
 hw/crypto/                   ChaCha20-Poly1305 引擎（缓冲版 / DMA 版）、AES-GCM 引擎、X25519 引擎（x25519.py）、
+                             SHA-256 引擎（sha256.py，可选）、
                              任意对齐 / 分散聚集 DMA 前端（realign.py）+ Python 参考实现 + 测试
 sim/sim_router.py            Verilator 仿真 SoC（同 CPU/同内存映射；两个 MAC 背靠背或接 TAP）
 sw/proxy/core/               proxy-core：加密、AEAD 后端、协议插件、配置/规则/嗅探
 sw/proxy/linux/proxyd.c      Linux 版透明代理（epoll + nftables 重定向）
 sw/proxy/test/               主机单元测试（run_unit.sh）、x86 端到端（proxyd / udp_check ↔ ssserver、sing-box）、仿真端到端
 sw/baremetal/router/         裸机代理路由固件（lwIP + 驱动 + DHCP/DNS + TCP/UDP 代理 + TCP/ICMP NAT + SNTP
-                             + 健康检查 probe.c + 温控 thermal.c + X25519 驱动）
+                             + 健康检查 probe.c + 温控 thermal.c + 网口角色 portdet.c + X25519 / SHA-256 驱动）
 sw/baremetal/bench/          基准固件
-sw/baremetal/lwip-patches/   lwIP 补丁（透明拦截、索引、零拷贝、窗口、SACK 恢复、乱序队列）
+sw/baremetal/lwip-patches/   lwIP 补丁（透明拦截、索引、零拷贝、窗口、SACK 恢复、乱序队列、尾部丢包探测）
 sw/buildroot/                Linux 版：Buildroot 外部树（内核配置、OpenSBI 补丁、路由脚本）
 sw/bootimg/, sw/dts/         Linux 版：linux.bin 加载器、设备树生成
 docs/WHITEPAPER.md           设计白皮书
 env/                         构建容器、测试容器、Vivado 包装（Debian 13 缺 libtinfo5）、依赖版本锁 deps.lock
 scripts/                     同步、板端烧写 / 引导（board.sh）、JTAG 控制台记录（term.py）、仿真测试脚本、
                              规则数据库生成（mkruledb.py）、分析器报告（prof_report.py、prof_lines.py）、
-                             真板基准（board_bench.py）、Surge 配置转换与核对（surge_router.py、surge_compare.py）
+                             真板基准（board_bench.py）、Surge 配置转换与核对（surge_router.py、surge_compare.py）、
+                             换 place 策略重跑实现（vivado_explore.tcl）、布线后再优化（vivado_postroute.tcl）
 ```
 
 ## 构建与验证（构建机：Linux x86-64 + Docker，Vivado 2022.2）
@@ -447,14 +559,25 @@ docker build -t fpga-linux-test env/test        # 一次性：端到端测试镜
 make bitstream HW_OUT=$PWD/build/hw-vexii HW_ARGS=--cpu=vexii           # SoC + Vivado
 env/run.sh make -C sw/baremetal/router BUILD_DIR=$PWD/build/hw-vexii    # 固件 router.bin
 
+# 生产版比特流（107.5 MHz）：余量只有几十 ps，LiteX 流程不收敛时从综合检查点换 place 策略重跑实现
+make bitstream HW_OUT=$PWD/build/hw-1075 HW_ARGS="--cpu=vexii --console=serial --sys-clk-freq=107.5e6 \
+    --vexii-extra=--relaxed-btb --wan-nbufs=1024 --vivado-place=AltSpreadLogic_medium"
+vivado -mode batch -source scripts/vivado_explore.tcl \
+    -tclargs build/hw-1075/gateware/i9plus_router_synth.dcp build/hw-1075/explore Explore   # 收敛才出 .bit/.bin
+vivado -mode batch -source scripts/vivado_postroute.tcl \
+    -tclargs build/hw-1075/explore/route.dcp build/hw-1075/postroute   # 差十几 ps 时：布线后再优化两轮
+
 # 验证
-env/run.sh bash sw/proxy/test/run_unit.sh                                     # proxy-core 单元测试（ASan/UBSan）
+env/run.sh bash sw/proxy/test/run_unit.sh                                     # proxy-core 单元测试（ASan/UBSan；含 Vision 白盒测试）
 docker run --rm --cap-add NET_ADMIN -v $PWD:/w:ro fpga-linux-test \
-    bash /w/sw/proxy/test/e2e_linux.sh                                        # 全部协议 TCP+UDP 对真实服务端
+    bash /w/sw/proxy/test/e2e_linux.sh                                        # 全部协议 TCP+UDP 对真实服务端（含 Vision + 内层 HTTPS）
 cd hw && ../env/run.sh python3 crypto/test_chacha20poly1305_dma.py && cd ..   # 引擎 RTL 仿真
 cd hw && ../env/run.sh python3 crypto/test_aesgcm_dma.py && cd ..
+cd hw && ../env/run.sh python3 crypto/test_sha256.py && cd ..
 make bench BENCH_CPU=vexii                                                    # 性能基准（仿真）
 E2E_CPU=vexii scripts/sim-e2e.sh                                              # 端到端（仿真 + TAP，E2E_CONNS 并发数）
+E2E_CPU=vexii E2E_ONLY=swap E2E_SWAP=1 scripts/sim-e2e.sh                     # 网线插反（PHY 0 接上游）；E2E_WAN_DHCP=1：WAN 走 DHCP
+E2E_CPU=vexii E2E_ONLY=keys E2E_CFLAGS=-DKEY_LONG_MS=300 scripts/sim-e2e.sh   # 按键（仿真寄存器按下）
 ```
 
 ## 烧写（接板子的电脑上）
@@ -495,9 +618,11 @@ CABLE=ft2232 CONSOLE=jtag scripts/board.sh boot      # 比特流进 SRAM + 串�
 * 实板进度：从 Flash 启动、日常使用。SDRAM 用 I9SDRPHY `rdly=1` + IOB 打包 + MMCM 开机动态相位校准
   （100 MHz 窗口 50/84 步 ≈ 5.95 ns）。代理（SS / SS 2022 / simple-obfs）已对真实服务器验证，包括代理链、
   健康检查、温控和 X25519 自检；VMess 只在仿真里对 sing-box 测过。
-* 协议：Trojan / VLESS / vmess+tls 需要 TLS 1.3 客户端（X25519 + HKDF + 现有 AEAD 引擎，可按
-  `pc_proto.h` 接入）；ws/grpc 传输、SS 插件、SS 2022 多用户没有。REALITY / XTLS-Vision、
-  QUIC 系（Hysteria2/TUIC）在这块板子上不现实。
+* 协议：
+  * VLESS 只支持 REALITY（`flow` 为空或 `xtls-rprx-vision`），只在仿真和 Linux 端到端里对 sing-box 测过，没接过真实服务端。
+  * Trojan / vmess+tls 要校验证书链（RSA / ECDSA），没做。
+  * ws/grpc 传输、SS 插件（simple-obfs http 以外）、SS 2022 多用户都没有。
+  * QUIC 系（Hysteria2/TUIC）在这块板子上不现实。
 * SOCKS5 / HTTP 出站不转发 UDP；UDP 规则按 IP 或 DNS 记录的域名匹配（不嗅探 QUIC 的 SNI）。
 * 不做 IPv6；traceroute 之类依赖 ICMP 差错报文的工具看不到中间跳（TCP/UDP 在路由器终结）。
 * 代理吞吐（真板 SS 约 250–300 Mbit/s）受限于单颗 CPU 跑 lwIP，以及唯一一颗 32 位 SDR SDRAM 的带宽

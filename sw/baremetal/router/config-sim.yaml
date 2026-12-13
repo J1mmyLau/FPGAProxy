@@ -18,11 +18,16 @@ proxies:
   # Chained: reached through ss1 (directly, and through the group SEL).
   - {name: home, type: ss, server: 10.0.0.1, port: 8393, cipher: aes-128-gcm, password: i9-home-password, dialer-proxy: ss1}
   - {name: home2, type: ss, server: 10.0.0.1, port: 8393, cipher: aes-128-gcm, password: i9-home-password, dialer-proxy: SEL}
+  # VLESS + REALITY (sing-box; camouflage sites 10.0.0.1:9443 AES-128-GCM, :9444 ChaCha20). Test key.
+  - {name: vl, type: vless, server: 10.0.0.1, port: 8443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, servername: www.example.test, reality-opts: {public-key: B4W8Ck_QdPiNirqjbfkHH4RSuouYqq1c-HlbN1b5ch4, short-id: 0123456789abcdef}}
+  - {name: vlcc, type: vless, server: 10.0.0.1, port: 8444, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, servername: www.example.test, reality-opts: {public-key: B4W8Ck_QdPiNirqjbfkHH4RSuouYqq1c-HlbN1b5ch4, short-id: 0123456789abcdef}}
+  - {name: vlv, type: vless, server: 10.0.0.1, port: 8445, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, flow: xtls-rprx-vision, servername: www.example.test, reality-opts: {public-key: B4W8Ck_QdPiNirqjbfkHH4RSuouYqq1c-HlbN1b5ch4, short-id: 0123456789abcdef}}
 proxy-groups:
   - {name: SEL, type: select, proxies: [ss1, REJECT]}
   # Health-checked groups (ssdead: nothing listens on its port).
   - {name: AUTO, type: url-test, url: 'http://10.0.0.1/hello.txt', interval: 60, proxies: [ssdead, ssobfs, ss1]}
   - {name: FB, type: fallback, url: 'http://10.0.0.1/hello.txt', interval: 60, timeout: 3000, proxies: [ssdead, ssaes, DIRECT]}
+  - {name: VLG, type: url-test, url: 'http://10.0.0.1/hello.txt', interval: 60, proxies: [vl]}
 rule-providers:
   ads: {type: http, behavior: classical, url: "http://example.invalid/ads.yaml", path: ./ads.yaml}
 rules:
@@ -46,5 +51,8 @@ rules:
   - IP-CIDR,203.0.113.26/32,ssobfs
   - IP-CIDR,203.0.113.27/32,home
   - IP-CIDR,203.0.113.28/32,home2
+  - IP-CIDR,203.0.113.33/32,vl
+  - IP-CIDR,203.0.113.34/32,vlcc
+  - IP-CIDR,203.0.113.35/32,vlv
   - IP-CIDR,10.0.0.0/8,DIRECT
   - MATCH,ss1

@@ -407,6 +407,7 @@ proxy-core 是可移植的 C99 库，同时用在裸机固件、Linux 守护进�
 | `ss` | chacha20-ietf-poly1305、aes-128-gcm、aes-256-gcm | ✓ | ✓（UDP 中继） |
 | `ss` | 2022-blake3-aes-128-gcm / aes-256-gcm / chacha20-poly1305（单用户） | ✓ | ✓ |
 | `vmess` | AEAD 头（alterId 0）；auto / aes-128-gcm / chacha20-poly1305 / none / zero | ✓ | ✓（走 TCP 流） |
+| `vless` | REALITY（TLS 1.3，`flow` 为空或 `xtls-rprx-vision`）；记录层 AES-128/256-GCM、ChaCha20-Poly1305；Vision 内层是 TLS 1.3 时握手后直通 | ✓ | — |
 | `socks5` | 可选用户名密码 | ✓ | — |
 | `http` | CONNECT，可选 Basic 认证 | ✓ | — |
 
@@ -416,7 +417,7 @@ VMess 和 SS 2022 带时间戳，固件先用 SNTP 对时，对时之前不建�
 
 **密码学**
 
-- 算法：ChaCha20-Poly1305、AES-GCM、SHA-1 / SHA-256 / SHA-512、HMAC / HKDF、BLAKE3、SHAKE128、XChaCha20、X25519、MD5、CRC32、FNV-1a。
+- 算法：ChaCha20-Poly1305、AES-GCM、SHA-1 / SHA-256 / SHA-384 / SHA-512、HMAC / HKDF、TLS 1.3 密钥派生、BLAKE3、SHAKE128、XChaCha20、X25519、MD5、CRC32、FNV-1a。
 - 全部对照公开向量或 Python 参考实现测试。
 - `pc_aead.c` 在运行时选择硬件引擎或软件实现；引擎支持任意对齐和分散聚集时直接下发描述符。
 
@@ -676,7 +677,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 **当前局限**
 
-- **协议**：Trojan / VLESS / vmess+tls 需要 TLS 1.3 客户端（X25519 已有，可用 HKDF + 现有 AEAD 引擎实现）。还没有 ws / grpc 传输、SS 插件、SS 2022 多用户。REALITY / XTLS-Vision 和 QUIC 系协议在这块板子上不现实。
+- **协议**：VLESS 只支持 REALITY（`flow` 为空或 `xtls-rprx-vision`）。Trojan / vmess+tls 要校验证书链（RSA / ECDSA），没做。还没有 ws / grpc 传输、SS 插件、SS 2022 多用户。QUIC 系协议在这块板子上不现实。
 - **UDP**：SOCKS5 / HTTP 出站不转发 UDP；UDP 规则只能按 IP 或 DNS 记录的域名匹配，不嗅探 QUIC 的 SNI。
 - **IPv6**：不支持。traceroute 一类依赖 ICMP 差错报文的工具看不到中间跳，因为 TCP / UDP 在路由器上终结。
 - **物理层**：LiteEth 的 7 系列 RGMII PHY 只支持千兆，对端必须是千兆口。
@@ -692,7 +693,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 4. UDP 进硬件流表。
 5. 硬件 TSO / LRO，减少 lwIP 每段的处理开销。
 6. 第二颗 CPU 核，或把 lwIP 的部分路径硬件化，突破单核协议处理的上限。
-7. TLS 1.3 客户端，支持 Trojan / VLESS。
+7. ~~TLS 1.3 客户端~~：VLESS + REALITY 已做（见 10.3）；Trojan 还缺证书链校验。
 
 ---
 
@@ -733,6 +734,13 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
   - dmacopy 的读地址和剩余字数改成按突发递增的寄存器；
   - RX 校验和每个字先打一拍再累加。
 - **XADC 温度监控**（`hw/common.py` `add_xadc()`）。
+- **状态灯**（`add_status_leds`）：XI050B4 底板的 4 颗蓝灯和 RJ45 绿/黄灯接在 FPGA 普通 IO 上（PHY 的 LED 脚没引出），
+  由固件按链路、角色、流量每 100 ms 刷新。
+- **网口交叉开关**（`hw/ethdma.py` `PortSwap`）：两个 PHY 的 MAC 核与两套 DMA 之间的 2×2 开关（sys 时钟一侧），
+  固件找到上游在哪个口后设置。LAN / WAN 两套 DMA 的缓冲数、FIFO 大小和 NAT 快路径方向不同，开关让它们跟着网线走。
+  107.5 MHz 下 Explore 布局 WNS +0.088 ns。
+- **SHA-256 压缩引擎**（`hw/crypto/sha256.py`，可选）：每块 65 拍，VLESS 握手的软件 SHA-256 约 600 k 周期可省掉大半；
+  只多约 360 个 LUT，但带上它的 SoC 在 107.5 MHz 下 27 种实现都差 0.06–0.5 ns（最差路径在 CPU 内），生产版不带。
 
 ### 10.3 新固件功能
 
@@ -745,6 +753,16 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 - `PUT /configs?save=false`。
 - 出站域名合并解析。
 - 内置全直连的兜底配置。
+- VLESS + REALITY（`proto_vless.c`）：自带 TLS 1.3 客户端，ClientHello 仿 Chrome。
+  - REALITY 认证与证书 HMAC 校验；三种 TLS 1.3 套件，记录层走 AEAD 引擎，上下行都走分散聚集。
+  - 每条连接 3 次 X25519 在引擎上，其中 2 次由主循环异步预算（引擎计算时主循环照常转发）。
+  - 握手：HMAC 密钥状态复用、ClientHello 等选定哈希后再算、REALITY 封装走 AES-GCM 引擎（长 AAD），1 MB 传输的总周期少 5.3%。
+  - 仿真对 sing-box 1 MB（含握手）：下载 186、上传 157–212 Mbit/s。
+  - XTLS-Vision：内层是 TLS 1.3 时，握手完成后两个方向各自转为直通，不再加 REALITY 记录层。
+- lwIP 补丁 0013：Tail Loss Probe。长连接上一轮的最后几帧丢了时，PTO（2 × SRTT，至少 50 ms）后重发最后一帧，
+  不再等约 2 s 的重传超时。
+- 网口角色自动检测（`portdet.c`）：在 LAN 一侧探测上游（DHCP DISCOVER / 对网关的 ARP），有应答就对调两个口；
+  确认之前 LAN 的 DHCP 服务不应答。
 - 详见 README 的固件一节。
 
 ### 10.4 部署
@@ -762,8 +780,10 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 - 提频：让 late-ALU 的分支晚一拍跳转（VexiiRiscv `Param.scala` 里 late-ALU 的 `jumpAt` 写死为 `lateAluAt`），
   或去掉 GShare / late ALU。有 CPU 正确性风险，需要大量回归。
-- TLS 1.3 客户端（Trojan / VLESS）：记录层用现有 AEAD 引擎，握手用 X25519 引擎。
-- X25519 两套乘法器并行（再用 15 个 DSP）。只有握手频繁时才有意义。
+- Trojan（要证书链校验）。
+- X25519 两套乘法器并行（再用 15 个 DSP）：评估后不做，VLESS 建连路径上只剩 1 次标量乘，每条连接最多省 1.3 ms。
+- SHA-256 引擎要等时序有余量（例如去掉 GShare 或改 late-ALU 跳转后）才能放进生产版。
+
 - 硬件流表两路组相联；UDP 进硬件流表。
 
 ---
@@ -777,7 +797,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | `sim/` | Verilator 仿真 SoC、SPI NOR Flash 模型 | 约 800 行 |
 | `sw/baremetal/router/` | 裸机路由固件：主循环、网卡驱动、DHCP、DNS、代理引擎、UDP 代理、TCP NAT、ICMP NAT、控制 API、Flash | 约 3,800 行 C |
 | `sw/baremetal/common/` | 平台层：分配器、memcpy 分流、时间 | 约 400 行 |
-| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×12 | — |
+| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×13 | — |
 | `sw/proxy/core/` | proxy-core：密码学、AEAD 后端、协议插件、配置 / 规则 / 规则数据库 / 嗅探 | 约 3,800 行 C |
 | `sw/proxy/test/` | 主机单元测试、Linux 端到端、仿真端到端 | 约 1,500 行 |
 | `sw/proxy/linux/`、`sw/buildroot/`、`sw/bootimg/`、`sw/dts/` | Linux 版：`proxyd`、Buildroot 外部树、加载器、设备树 | — |

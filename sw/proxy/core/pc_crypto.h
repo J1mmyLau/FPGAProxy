@@ -60,6 +60,8 @@ void pc_sha256_init(pc_sha256_t *c);
 void pc_sha256_update(pc_sha256_t *c, const uint8_t *m, size_t len);
 void pc_sha256_final(pc_sha256_t *c, uint8_t out[32]);
 void pc_sha256(const uint8_t *m, size_t len, uint8_t out[32]);
+/* Platform accelerator for the compression function (NULL: software): h <- h + rounds(h, block). */
+extern void (*pc_sha256_block_hw)(uint32_t h[8], const uint8_t block[64]);
 void pc_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *m, size_t len, uint8_t out[32]);
 void pc_hkdf_sha256(const uint8_t *salt, size_t slen, const uint8_t *ikm, size_t ilen,
                     const uint8_t *info, size_t infolen, uint8_t *okm, size_t olen);
@@ -69,12 +71,18 @@ typedef struct { uint64_t h[8]; uint64_t len; uint8_t buf[128]; size_t n; } pc_s
 void pc_sha512_init(pc_sha512_t *c);
 void pc_sha512_update(pc_sha512_t *c, const uint8_t *m, size_t len);
 void pc_sha512_final(pc_sha512_t *c, uint8_t out[64]);
+void pc_sha384_init(pc_sha512_t *c);          /* SHA-384: the first 48 bytes of pc_sha512_final(). */
 void pc_hmac_sha512(const uint8_t *key, size_t klen, const uint8_t *m, size_t len, uint8_t out[64]);
 
 /* X25519 (RFC 7748) ---------------------------------------------------------------------------- */
 void pc_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
 /* Platform accelerator (NULL: none): 0 when it computed the result, else the software ladder runs. */
 extern int (*pc_x25519_hw)(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+/* The accelerator without waiting (NULL: none). start(): 0 when started, else busy. poll(): 1 with
+ * the result, 0 while running, -1 if nothing was started. A pc_x25519() meanwhile finishes the
+ * running one first (its result kept for poll()). */
+extern int (*pc_x25519_start)(const uint8_t scalar[32], const uint8_t point[32]);
+extern int (*pc_x25519_poll)(uint8_t out[32]);
 void pc_x25519_base(uint8_t out[32], const uint8_t scalar[32]);
 
 /* BLAKE3 (inputs <= 1024 bytes, outputs <= 32 bytes) -------------------------------------------- */

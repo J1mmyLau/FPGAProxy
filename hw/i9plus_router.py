@@ -199,6 +199,7 @@ class RouterSoC(SoCCore):
             )
             common.add_eth(self, 1, self.ethphy1, "ethphy1_eth", fastpath=True)
             common.add_natfast(self, enable=with_natfast)
+            common.add_port_swap(self)
 
         # SPI Flash: memory-mapped (BIOS boot, rule database read in place) + master (the firmware
         # erases/programs its configuration area) ---------------------------------------------------
@@ -216,6 +217,11 @@ class RouterSoC(SoCCore):
 
         # Die temperature / supplies (firmware thermal protection) ----------------------------------
         common.add_xadc(self, sys_clk_freq)
+
+        # Carrier status LEDs (blue LED0-3, RJ45 LEDs) ---------------------------------------------
+        if common.WITH_STATUS_LEDS:
+            common.add_status_leds(self, Cat(platform.request("carrier_led"), platform.request("eth_led")))
+            common.add_keys(self, platform.request("carrier_key"))
 
         # LED --------------------------------------------------------------------------------------
         self.leds = LedChaser(
@@ -255,6 +261,12 @@ def main():
              "one of six tried that met timing at 110 MHz).")
     parser.add_argument("--no-x25519",     action="store_true",
                         help="Without the X25519 engine (crypto/x25519.py).")
+    parser.add_argument("--no-port-swap",  action="store_true",
+                        help="Without the port swap crossbar (ethdma0 always on PHY 0 / LAN).")
+    parser.add_argument("--no-status-leds", action="store_true",
+                        help="Without the carrier's status LEDs (blue LED0-3 and RJ45 LEDs of the XI050B4).")
+    parser.add_argument("--sha256",        action="store_true",
+                        help="With the SHA-256 compression engine (crypto/sha256.py; timing not met at 107.5 MHz).")
     parser.add_argument("--wan-nbufs",     default=None, type=int,
         help="RX DMA buffers of the WAN MAC (power of 2; default common.ETH_NBUFS[1]).")
     parser.add_argument("--no-dma-interleave", action="store_true",
@@ -265,6 +277,12 @@ def main():
     args = parser.parse_args()
     if args.no_x25519:
         common.WITH_X25519 = False
+    if args.sha256:
+        common.WITH_SHA256 = True
+    if args.no_port_swap:
+        common.WITH_PORT_SWAP = False
+    if args.no_status_leds:
+        common.WITH_STATUS_LEDS = False
     if args.wan_nbufs:
         assert args.wan_nbufs & (args.wan_nbufs - 1) == 0, "--wan-nbufs: a power of 2"
         common.ETH_NBUFS[1] = args.wan_nbufs

@@ -38,7 +38,10 @@ static const uint32_t IV256[8] = {
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 };
 
+void (*pc_sha256_block_hw)(uint32_t h[8], const uint8_t block[64]);
+
 static void sha256_block(uint32_t h[8], const uint8_t *p) {
+    if (pc_sha256_block_hw) { pc_sha256_block_hw(h, p); return; }
     uint32_t w[64], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
     for (int i = 0; i < 16; i++) w[i] = ld32be(p + 4 * i);
     for (int i = 16; i < 64; i++) {
@@ -153,6 +156,11 @@ static void sha512_block(uint64_t h[8], const uint8_t *p) {
 }
 
 void pc_sha512_init(pc_sha512_t *c) { memcpy(c->h, IV512, 64); c->len = 0; c->n = 0; }
+static const uint64_t IV384[8] = {
+    0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull, 0x9159015a3070dd17ull, 0x152fecd8f70e5939ull,
+    0x67332667ffc00b31ull, 0x8eb44a8768581511ull, 0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull,
+};
+void pc_sha384_init(pc_sha512_t *c) { memcpy(c->h, IV384, 64); c->len = 0; c->n = 0; }
 
 void pc_sha512_update(pc_sha512_t *c, const uint8_t *m, size_t len) {
     c->len += len;

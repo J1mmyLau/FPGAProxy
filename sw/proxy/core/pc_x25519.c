@@ -122,6 +122,8 @@ static void fe_invert(fe out, const fe z) {          /* z^(p-2) = z^(2^255 - 21)
 }
 
 int (*pc_x25519_hw)(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]);
+int (*pc_x25519_start)(const uint8_t scalar[32], const uint8_t point[32]);
+int (*pc_x25519_poll)(uint8_t out[32]);
 
 void pc_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
     if (pc_x25519_hw && pc_x25519_hw(out, scalar, point) == 0) return;

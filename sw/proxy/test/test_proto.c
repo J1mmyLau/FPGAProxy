@@ -370,6 +370,33 @@ int main(int argc, char **argv) {
         free(c);
     }
 
+    /* Scattered AEAD input with an appended trailer (pc_aead_sg_append(), VLESS records' content
+     * type): the same as sealing / opening the gathered bytes. */
+    for (int ci = 0; ci < 3; ci++) {
+        const pc_aead_alg_t *a = pc_aead_find(ciphers[ci], 0);
+        uint8_t key[32], nonce[12], ad[5] = {0x17, 3, 3, 0, 0}, t1[16], t2[16], tr = 0x17;
+        static uint8_t plain[20000], junk[20000 + 64], c1[20000], c2[20000];
+        for (int i = 0; i < 32; i++) key[i] = (uint8_t)(i * 13);
+        memset(nonce, 9, 12);
+        int ok = 1;
+        for (int round = 0; round < 20 && ok; round++) {
+            size_t n = (size_t)(rand() % 16384);
+            for (size_t i = 0; i < n; i++) plain[i] = (uint8_t)rand();
+            plain[n] = tr;
+            a->seal(key, nonce, ad, 5, plain, n + 1, c1, t1);
+            pc_aead_sg_begin(junk, n, sg_pc, n ? scatter(plain, n) : 0);
+            memset(junk, 0xee, n + 1);
+            ok &= pc_aead_sg_is(junk, n) && pc_aead_sg_append(&tr, 1) == 0;
+            a->seal(key, nonce, ad, 5, junk, n + 1, c2, t2);
+            pc_aead_sg_end();
+            ok &= !memcmp(c1, c2, n + 1) && !memcmp(t1, t2, 16);
+            pc_aead_sg_begin(junk, n, sg_pc, n ? scatter(plain, n) : 0);   /* Gathered instead. */
+            pc_aead_sg_gather();
+            ok &= !memcmp(junk, plain, n) && !pc_aead_sg_is(junk, n);
+        }
+        CHECK(ok, "%s: scattered input + appended trailer = gathered", ciphers[ci]);
+    }
+
     printf("RESULT: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails != 0;
 }

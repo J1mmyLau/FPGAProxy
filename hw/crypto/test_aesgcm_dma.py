@@ -200,7 +200,7 @@ def tb(dut, mem, results):
     for n in range(int(os.environ.get("NTESTS", "10"))):
         key   = bytes(rng.getrandbits(8) for _ in range(rng.choice([16, 32])))
         nonce = bytes(rng.getrandbits(8) for _ in range(12))
-        aad   = bytes(rng.getrandbits(8) for _ in range(rng.choice([0, 5, 13, 16, 32])))
+        aad   = bytes(rng.getrandbits(8) for _ in range(rng.choice([0, 5, 13, 16, 32, 75, 599])))   # (599: a TLS ClientHello, REALITY)
         ln    = rng.choice([1, 3, 17, 63, 64, 65, 129, 333, 1460, 2000])
         pt    = bytes(rng.getrandbits(8) for _ in range(ln))
         segs  = segments(ln)

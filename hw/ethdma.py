@@ -554,8 +554,9 @@ class EthDMA(LiteXModule):
     """LiteEth MAC core + RX/TX DMA. rx_bus/tx_bus go on the coherent DMA bus. The caller renames
     the eth_tx/eth_rx clock domains to the PHY's. fastpath: received frames go through
     rx.frames_out / rx.frames_in, and fast_tx frames are transmitted between the TX DMA's frames
-    (NAT fast path, natfast.py)."""
-    def __init__(self, phy, nbufs=128, fastpath=False, rx_fifo_words=2048):
+    (NAT fast path, natfast.py). xbar: the MAC core (core.source / core.sink) and the DMA side
+    (mac_rx / mac_tx) are left unconnected, for PortSwap."""
+    def __init__(self, phy, nbufs=128, fastpath=False, rx_fifo_words=2048, xbar=False):
         from liteeth.mac.core import LiteEthMACCore
         self.rx_bus = AXIInterface(data_width=32, address_width=32, id_width=1, mode="w")
         self.tx_bus = AXIInterface(data_width=32, address_width=32, id_width=1, mode="r")
@@ -565,13 +566,17 @@ class EthDMA(LiteXModule):
             with_store_and_forward=False)
         self.rx = rx = EthRxDMA(self.rx_bus, nbufs=nbufs, fifo_words=rx_fifo_words, split=fastpath)
         self.tx = tx = EthTxDMA(self.tx_bus)
-        self.comb += core.source.connect(rx.sink)
+        self.mac_rx = stream.Endpoint(eth_phy_description(32))     # Frames for the RX side.
+        self.mac_tx = stream.Endpoint(eth_phy_description(32))     # Frames from the TX side.
+        self.comb += self.mac_rx.connect(rx.sink)
         if fastpath:
             from litex.soc.interconnect.packet import Arbiter
             self.fast_tx = stream.Endpoint(eth_phy_description(32))
-            self.tx_arbiter = Arbiter([tx.source, self.fast_tx], core.sink)
+            self.tx_arbiter = Arbiter([tx.source, self.fast_tx], self.mac_tx)
         else:
-            self.comb += tx.source.connect(core.sink)
+            self.comb += tx.source.connect(self.mac_tx)
+        if not xbar:
+            self.comb += [core.source.connect(self.mac_rx), self.mac_tx.connect(core.sink)]
 
         # CSRs.
         self._rx_base  = CSRStorage(32, description="RX buffer area (byte address, 2 KB aligned).")
@@ -628,3 +633,27 @@ class EthDMA(LiteXModule):
             self._tx_space.status.eq(32 - tx.desc.level),
             self._tx_done.status.eq(tx.frames),
         ]
+
+
+class PortSwap(LiteXModule):
+    """Crossbar between the two PHYs' MAC cores and the two MACs' DMA sides (sys domain, after the
+    cores' clock domain crossings), CSR "ethswap": with swap set, PHY 0's frames go to ethdma1 and
+    ethdma1's to PHY 0, PHY 1 <-> ethdma0. The router's roles (ethdma0 LAN, ethdma1 WAN: their buffer
+    counts, FIFO sizes and the NAT fast path's directions differ) then follow the cables; the
+    firmware finds where the upstream is and sets it. Changed only when the ports are re-assigned
+    (a frame in flight at that moment is lost)."""
+    def __init__(self, dmas):
+        self._swap = CSRStorage(1, description="PHY 0 <-> ethdma1, PHY 1 <-> ethdma0.")
+        sw = Signal()
+        self.sync += sw.eq(self._swap.storage)
+        core = [d.core for d in dmas]
+
+        def fwd(dst, a, b):     # dst (an endpoint's sink side) <- a, or b when swapped (not ready).
+            return [dst.valid.eq(Mux(sw, b.valid, a.valid)), dst.first.eq(Mux(sw, b.first, a.first)),
+                    dst.last.eq(Mux(sw, b.last, a.last)),
+                    dst.payload.raw_bits().eq(Mux(sw, b.payload.raw_bits(), a.payload.raw_bits()))]
+        for i in range(2):
+            self.comb += fwd(dmas[i].mac_rx, core[i].source, core[1 - i].source)     # PHY -> DMA
+            self.comb += core[i].source.ready.eq(Mux(sw, dmas[1 - i].mac_rx.ready, dmas[i].mac_rx.ready))
+            self.comb += fwd(core[i].sink, dmas[i].mac_tx, dmas[1 - i].mac_tx)       # DMA -> PHY
+            self.comb += dmas[i].mac_tx.ready.eq(Mux(sw, core[1 - i].sink.ready, core[i].sink.ready))

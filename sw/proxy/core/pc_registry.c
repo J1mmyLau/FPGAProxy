@@ -3,10 +3,13 @@
 #include <string.h>
 #include "pc_proto.h"
 
-extern const pc_proto_t pc_proto_ss, pc_proto_vmess, pc_proto_socks5, pc_proto_http;
+extern const pc_proto_t pc_proto_ss, pc_proto_vmess, pc_proto_vless, pc_proto_socks5, pc_proto_http;
 
 static const pc_proto_t *const protocols[] = {
     &pc_proto_ss, &pc_proto_vmess,
+#ifndef PC_NO_VLESS
+    &pc_proto_vless,
+#endif
 #ifndef PC_NO_SOCKS5
     &pc_proto_socks5,
 #endif

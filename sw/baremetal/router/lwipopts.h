@@ -63,6 +63,9 @@ void *pc_calloc(size_t n, size_t size);
 #define LWIP_UDP                    1
 #define LWIP_TCP                    1
 #define LWIP_DHCP                   1
+/* No ARP check of the leased WAN address (RFC 5227 probes: 5-9 s before the address is used, at every
+ * boot; the upstream's DHCP server is the authority, as for OpenWrt's udhcpc). */
+#define LWIP_DHCP_DOES_ACD_CHECK    0
 #define LWIP_DNS                    1
 #define DNS_TABLE_SIZE              8
 #define DNS_MAX_SERVERS             2

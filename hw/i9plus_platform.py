@@ -20,6 +20,16 @@ _io = [
     # Onboard LED D2.
     ("user_led", 0, Pins("A18"), IOStandard("LVCMOS33")),
 
+    # BigPig-Bro XI050B4 / XI050AB carrier (pins from the vendor's examples, github.com/BigPig-Bro/xilinx,
+    # XI050AB/all_test/src/top.xdc; silkscreen ETH0_G U7, ETH0_Y U6, ETH1_G P5, ETH1_Y T6). All active low.
+    # Blue LEDs LED0-3 (above the keys SW0-3).
+    ("carrier_led", 0, Pins("N14 P15 P16 R16"), IOStandard("LVCMOS33")),
+    # RJ45 jack LEDs, in the order eth 0 green, eth 0 yellow, eth 1 green, eth 1 yellow. The carrier's
+    # "ETH0" is the PHY on eth 1 (RGMII TX clock M6) and its "ETH1" the PHY on eth 0.
+    ("eth_led", 0, Pins("P5 T6 U7 U6"), IOStandard("LVCMOS33")),
+    # Keys SW0-3 (low when pressed; pulled up on the carrier, PULLUP as well).
+    ("carrier_key", 0, Pins("U17 P17 V17 N17"), IOStandard("LVCMOS33"), Misc("PULLUP=TRUE")),
+
     # Serial: CH347 UART on the Ext-Board (connector P2, pins 23/25 -> SODIMM 41/51).
     ("serial", 0,
         Subsignal("tx", Pins("R2")),

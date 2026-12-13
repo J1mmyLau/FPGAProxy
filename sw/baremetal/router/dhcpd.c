@@ -15,7 +15,7 @@ static struct netif *lan;
 static lease_t leases[POOL_MAX];
 static uint32_t pool_start, pool_size, lease_secs;
 static ip4_addr_t dns_server;
-static uint32_t n_req, n_bad, n_offer, n_ack, n_nak;
+static uint32_t n_req, n_bad, n_offer, n_ack, n_nak, n_held;
 
 static int lease_find(const uint8_t *mac) {
     int free_idx = -1;
@@ -48,6 +48,7 @@ static void recv_cb(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
     uint8_t *t = opt_find(m + 240, m + len, 53);
     if (!t || t[1] != 1) { n_bad++; return; }
     uint8_t type = t[2], reply;
+    if (!portdet_lan_ok()) { n_held++; return; }        /* (Roles not known yet: maybe the upstream.) */
     int idx = lease_find(m + 28);
     if (idx < 0) return;
     uint32_t yi = pool_start + (uint32_t)idx;           /* Host order. */
@@ -91,8 +92,9 @@ static void recv_cb(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
 }
 
 void dhcpd_stats(void) {
-    printf("dhcpd: %lu requests (%lu malformed), %lu offers, %lu acks, %lu naks\n", (unsigned long)n_req,
-           (unsigned long)n_bad, (unsigned long)n_offer, (unsigned long)n_ack, (unsigned long)n_nak);
+    printf("dhcpd: %lu requests (%lu malformed, %lu before the port roles were known), %lu offers, %lu acks, %lu naks\n",
+           (unsigned long)n_req, (unsigned long)n_bad, (unsigned long)n_held, (unsigned long)n_offer,
+           (unsigned long)n_ack, (unsigned long)n_nak);
 }
 
 void dhcpd_start(struct netif *netif, uint32_t first, uint32_t count, uint32_t lease) {

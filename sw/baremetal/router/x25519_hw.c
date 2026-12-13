@@ -9,6 +9,7 @@
 #include <generated/csr.h>
 #include <generated/soc.h>
 
+#include "pc_aead.h"
 #include "pc_crypto.h"
 #include "router.h"
 
@@ -56,9 +57,9 @@ static void put_small(int slot, uint32_t v) {
     put_slot(slot, l);
 }
 
-static int x25519_engine(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+static void engine_load(const uint8_t scalar[32], const uint8_t point[32]) {
     uint8_t k[32];
-    uint32_t u[NL], kl[NL], r[NL];
+    uint32_t u[NL], kl[NL];
     memcpy(k, scalar, 32);
     k[0] &= 248; k[31] &= 127; k[31] |= 64;
     to_limbs(u, point);
@@ -66,12 +67,51 @@ static int x25519_engine(uint8_t out[32], const uint8_t scalar[32], const uint8_
     put_slot(0, u); put_small(1, 1); put_small(2, 0); put_slot(3, u); put_small(4, 1);
     put_small(15, 121665); put_slot(16, kl);
     x25519_start_write(1);
-    while (x25519_busy_read()) ;
+    memset(k, 0, sizeof(k)); memset(kl, 0, sizeof(kl));
+}
+
+static void engine_read(uint8_t out[32]) {
+    uint32_t r[NL];
     for (int i = 0; i < NL; i++) { x25519_adr_write(i); r[i] = x25519_rdata_read(); }
     from_limbs(out, r);
-    memset(k, 0, sizeof(k)); memset(kl, 0, sizeof(kl));
     put_small(16, 0);                          /* (scalar out of the engine) */
+}
+
+/* Asynchronous use (pc_x25519_start / _poll): 1 running, 2 finished early (result in a_out). */
+static int a_state;
+static uint8_t a_out[32];
+
+static int x25519_engine(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
+    if (a_state == 1) {                        /* (At most ~2.6 ms.) */
+        while (x25519_busy_read()) ;
+        engine_read(a_out); a_state = 2;
+    }
+    engine_load(scalar, point);
+    /* ~2.6 ms: received frames are staged meanwhile (and input to running relays processed), as
+     * during long AEAD commands; the hook never starts another scalar multiplication. */
+    int more = pc_aead_busy_hook != NULL, first = 1;
+    while (x25519_busy_read())
+        if (more) { more = pc_aead_busy_hook(first); first = 0; }
+    engine_read(out);
     return 0;
+}
+
+static int x25519_async_start(const uint8_t scalar[32], const uint8_t point[32]) {
+    if (a_state) return -1;
+    engine_load(scalar, point);
+    a_state = 1;
+    return 0;
+}
+
+static int x25519_async_poll(uint8_t out[32]) {
+    if (a_state == 1) {
+        if (x25519_busy_read()) return 0;
+        engine_read(out);
+    } else if (a_state == 2) {
+        memcpy(out, a_out, 32); memset(a_out, 0, 32);
+    } else return -1;
+    a_state = 0;
+    return 1;
 }
 
 static const uint8_t t_k[32] = {
@@ -86,23 +126,25 @@ static const uint8_t t_r[32] = {
 
 int x25519_hw_us, x25519_sw_us;   /* Boot measurement (0: not run). */
 
-void x25519_hw_init(void) {
+void x25519_hw_init(int against_sw) {
     uint8_t r[32], r2[32];
     uint32_t t0 = pc_cycles();
     x25519_engine(r, t_k, t_u);
     uint32_t t1 = pc_cycles();
     int ok = memcmp(r, t_r, 32) == 0;
-    /* The engine against the software ladder on a derived scalar / point too. */
-    uint8_t k2[32], u2[32];
-    for (int i = 0; i < 32; i++) { k2[i] = r[i] ^ t_k[i]; u2[i] = r[31 - i]; }
-    uint32_t t2 = pc_cycles();
-    pc_x25519(r2, k2, u2);                     /* (software: the hook is not set yet) */
-    uint32_t t3 = pc_cycles();
-    x25519_engine(r, k2, u2);
-    ok &= memcmp(r, r2, 32) == 0;
+    uint32_t t2 = 0, t3 = 0;
+    if (against_sw) {       /* The engine against the software ladder on a derived scalar / point. */
+        uint8_t k2[32], u2[32];
+        for (int i = 0; i < 32; i++) { k2[i] = r[i] ^ t_k[i]; u2[i] = r[31 - i]; }
+        t2 = pc_cycles();
+        pc_x25519(r2, k2, u2);                 /* (software: the hook is not set yet) */
+        t3 = pc_cycles();
+        x25519_engine(r, k2, u2);
+        ok &= memcmp(r, r2, 32) == 0;
+    }
     x25519_hw_us = (int)((t1 - t0) / (CONFIG_CLOCK_FREQUENCY / 1000000));
     x25519_sw_us = (int)((t3 - t2) / (CONFIG_CLOCK_FREQUENCY / 1000000));
-    if (ok) pc_x25519_hw = x25519_engine;
+    if (ok) { pc_x25519_hw = x25519_engine; pc_x25519_start = x25519_async_start; pc_x25519_poll = x25519_async_poll; }
     printf("x25519: engine %s, %d us per scalar multiplication (software %d us)\n",
         ok ? "OK" : "FAILED self-test (software used)", x25519_hw_us, x25519_sw_us);
 }
@@ -110,6 +152,6 @@ void x25519_hw_init(void) {
 #else
 
 int x25519_hw_us, x25519_sw_us;
-void x25519_hw_init(void) {}
+void x25519_hw_init(int against_sw) { (void)against_sw; }
 
 #endif

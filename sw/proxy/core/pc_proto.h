@@ -93,7 +93,24 @@ struct pc_proto {
                          uint8_t *out, size_t cap);
     long   (*udp_decode)(void *us, uint8_t *buf, size_t len, pc_target_t *src, uint8_t **out);
     int    (*init_udp)(void *sess, const pc_outbound_t *ob, const pc_target_t *dst);
+
+    /* Optional. fini(): releases what init() allocated (called before the session is freed, also
+     * when init() failed). tx_want(): nonzero when tx(NULL, 0) has protocol bytes to send that an
+     * rx() step produced (e.g. a TLS client's second flight), so the front end runs the upstream
+     * side after a downstream step even when the client has nothing to send. */
+    void   (*fini)(void *sess);
+    int    (*tx_want)(void *sess);
+    /* Largest rx() step a reply can start with (0: small, a few KB); e.g. TLS records. */
+    uint32_t rx_step_max;
 };
+
+/* Idle-time work of the VLESS plug-in: one X25519 key pair (and REALITY key) ahead for the server
+ * used last, so a new connection needs one scalar multiplication instead of three. 1: did work. */
+int pc_vless_prepare(void);
+/* Statistics: VLESS Vision connections whose upstream [0] / downstream [1] went direct (raw). */
+extern uint32_t pc_vless_direct[2];
+
+static inline void pc_sess_fini(const pc_proto_t *p, void *sess) { if (p && p->fini && sess) p->fini(sess); }
 
 #define PC_UDP_OVERHEAD    (64 + 260)     /* Max bytes udp_encode() adds (header, address, tag). */
 #define PC_UDP_STREAM_MAX  8192

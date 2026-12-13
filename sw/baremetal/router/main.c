@@ -68,8 +68,10 @@ static void con_sync(void) {                            /* Back to waiting (trap
 #ifdef CSR_ETHPHY_MDIO_W_ADDR
 #include <libliteeth/mdio.h>
 /* PHY link state through MDIO (both B50612D share the bus): the PHYs are found at boot by scanning
- * the addresses; their link is read every 10 s (an MDIO read blocks ~0.6 ms), printed when it
- * changes and with the statistics. Speed/duplex: Broadcom auxiliary status (0x19) bits 10:8. */
+ * the addresses; then one PHY's status is read per second, in turn (an MDIO read blocks ~0.6 ms;
+ * the link bit latches low, so one read sees a drop since the last), printed when it changes and
+ * with the statistics. A link coming back makes portdet.c check where the upstream is (the cables
+ * may have moved). Speed/duplex: Broadcom auxiliary status (0x19) bits 10:8. */
 /* Clause 22 read, libliteeth's sequence at ~1 MHz MDC (its mdio_read() takes ~0.8 ms: it would
  * hold the main loop long enough for the RX rings to overflow at line rate). */
 static void mdio_wait(void) {
@@ -123,17 +125,97 @@ static void phy_print(void) {
 }
 static void phy_poll(void) {
     static uint32_t last;
-    if (!n_phy || (i9_now_ms() - last < 10000 && phy_state[0] >= 0)) return;
-    last = i9_now_ms();
-    uint64_t t0 = i9_cycles();
-    int changed = 0;
-    for (int i = 0; i < n_phy; i++) {
-        phy_rd(phy_addr[i], 1);                          /* Link status latches low: read twice. */
-        int st = (phy_rd(phy_addr[i], 1) & 4) ? (phy_rd(phy_addr[i], 0x19) >> 8) & 7 : 8;
-        if (st != phy_state[i]) { phy_state[i] = st; changed = 1; }
+    static int next;
+    if (!n_phy) return;
+    if (phy_state[0] < 0) {                              /* Boot: all of them, settled. */
+        for (int i = 0; i < n_phy; i++) {
+            phy_rd(phy_addr[i], 1);
+            phy_state[i] = (phy_rd(phy_addr[i], 1) & 4) ? (phy_rd(phy_addr[i], 0x19) >> 8) & 7 : 8;
+        }
+        last = i9_now_ms();
+        phy_print();
+        return;
     }
+    if (i9_now_ms() - last < 1000) return;
+    last = i9_now_ms();
+    int i = next;
+    next = (next + 1) % n_phy;
+    uint64_t t0 = i9_cycles();
+    int st = (phy_rd(phy_addr[i], 1) & 4) ? (phy_state[i] == 8 ? (phy_rd(phy_addr[i], 0x19) >> 8) & 7 : phy_state[i]) : 8;
     phy_poll_us = (uint32_t)((i9_cycles() - t0) / (CONFIG_CLOCK_FREQUENCY / 1000000));
-    if (changed) phy_print();
+    if (st == phy_state[i]) return;
+    int back = phy_state[i] == 8;
+    phy_state[i] = st;
+    phy_print();
+    if (back) portdet_relink();
+}
+#endif
+
+/* Status LEDs, every 100 ms ("on, flickering": lit, dark every other tick while frames pass).
+ *   Core board D2 (green)            heartbeat: the firmware runs (LiteX LedChaser register).
+ * XI050B4 carrier (CSR statled, hw/common.py add_status_leds):
+ *   LED0  internet                   off: no Ethernet link; fast blink: finding the ports' roles;
+ *                                    slow blink: no WAN address; on: online
+ *   LED1  WAN port                   on while its link is up, flickering with its traffic
+ *   LED2  LAN port                   likewise
+ *   LED3  proxy                      on while proxied connections are open, flickering while they move
+ *                                    data; off in direct mode (key SW0)
+ *   all four on for 300 ms           a key's action done (i9_led_ack)
+ *   RJ45 green                       link, flickering with the port's traffic
+ *   RJ45 yellow                      1000 Mbit/s link
+ * Traffic: frames through the CPU (both MACs) plus the NAT fast path's forwarded frames (which use
+ * both ports). Link: MDIO (phy_poll, one PHY a second; phy_state[i] is PHY i, MDIO address i). */
+static uint32_t led_ack_until;
+void i9_led_ack(void) { led_ack_until = i9_now_ms() + 300; }
+
+#if defined(CSR_LEDS_BASE) || defined(CSR_STATLED_BASE)
+static void led_tick(void *arg) {
+    (void)arg;
+    static uint32_t n, last_lan, last_wan, last_nat, last_px;
+    uint32_t rx, tx, drops, lan, wan, nat = 0, px;
+    liteeth_stats(&lan_if, &rx, &tx, &drops); lan = rx + tx;
+    liteeth_stats(&wan_if, &rx, &tx, &drops); wan = rx + tx;
+#ifdef CSR_NATFAST_BASE
+    nat = natfast_fwd0_read() + natfast_fwd1_read();
+#endif
+    uint32_t conns = proxy_activity(&px);
+    int nat_busy = nat != last_nat;
+    int busy_lan = lan != last_lan || nat_busy, busy_wan = wan != last_wan || nat_busy, busy_px = px != last_px;
+    last_lan = lan; last_wan = wan; last_nat = nat; last_px = px;
+    n++;
+    int flick = n & 1;
+#ifdef CSR_LEDS_BASE
+    leds_out_write((n / 5) & 1);                                    /* 1 Hz heartbeat */
+#endif
+#ifdef CSR_STATLED_BASE
+    int link[2] = {1, 1}, gig[2] = {0, 0};
+#ifdef CSR_ETHPHY_MDIO_W_ADDR
+    for (int i = 0; i < 2; i++) {
+        int st = i < n_phy ? phy_state[i] : -1;
+        link[i] = st >= 0 && st < 8; gig[i] = st == 6 || st == 7;
+    }
+#endif
+    int wphy = portdet_swapped() ? 0 : 1, lphy = 1 - wphy;          /* physical PHY of each role */
+    int busy_phy[2];
+    busy_phy[wphy] = busy_wan; busy_phy[lphy] = busy_lan;
+    int on_net;
+    if (!link[0] && !link[1])                               on_net = 0;
+    else if (!portdet_known())                              on_net = n & 2;
+    else if (ip4_addr_isany_val(*netif_ip4_addr(&wan_if)))  on_net = (n / 5) & 1;
+    else                                                    on_net = 1;
+    uint32_t v = 0;
+    if (on_net)                                     v |= 1 << 0;
+    if (link[wphy] && !(busy_wan && flick))         v |= 1 << 1;
+    if (link[lphy] && !(busy_lan && flick))         v |= 1 << 2;
+    if (conns && !cfg_mode_direct() && !(busy_px && flick)) v |= 1 << 3;
+    if ((int32_t)(led_ack_until - i9_now_ms()) > 0) v |= 15;
+    for (int i = 0; i < 2; i++) {
+        if (link[i] && !(busy_phy[i] && flick))     v |= 1u << (4 + 2 * i);
+        if (link[i] && gig[i])                      v |= 1u << (5 + 2 * i);
+    }
+    statled_out_write(v);
+#endif
+    sys_timeout(100, led_tick, NULL);
 }
 #endif
 
@@ -162,11 +244,18 @@ int64_t pc_time(void) {
 
 uint32_t i9_rand32(void) { uint32_t r; pc_random((uint8_t *)&r, 4); return r; }
 
+/* The first SNTP query goes out at boot, before a DHCP lease or out of the other port when the cables
+ * are swapped; lwIP would ask again only after SNTP_RETRY_TIMEOUT. */
+void i9_sntp_kick(void) {
+    if (!time_base && sntp_enabled() && !ip4_addr_isany_val(*netif_ip4_addr(&wan_if))) { sntp_stop(); sntp_init(); }
+}
+
 static void wan_status(struct netif *n) {
     if (!ip4_addr_isany_val(*netif_ip4_addr(n))) {
         printf("wan: %s", ip4addr_ntoa(netif_ip4_addr(n)));
         printf(" gw %s", ip4addr_ntoa(netif_ip4_gw(n)));
         printf(" dns %s\n", ipaddr_ntoa(dns_getserver(0)));
+        i9_sntp_kick();
     }
 }
 
@@ -354,6 +443,10 @@ __attribute__((naked, aligned(4))) static void trap_entry(void) {
 static pc_config_t *load_config(void) {
     const char *err; int line;
     const char *f = flash_config_text();
+    if (f && keys_safe_mode()) {
+        printf("config: key SW3 held: safe mode, the built-in configuration (the stored one is kept)\n");
+        f = NULL;
+    }
     if (f) {
         pc_config_t *c = pc_config_load(f, &err, &line);
         if (c) { printf("config: SPI flash\n"); return c; }
@@ -406,8 +499,11 @@ int main(void) {
             cfg.outbounds[i].dialer ? pc_target_name(&cfg, cfg.outbounds[i].dialer - 1) : "");
     printf("rules: %d (%d skipped), groups: %d\n", cfg.n_rules, cfg.n_skipped, cfg.n_groups);
 #ifndef CSR_XADC_SIM_TEMPERATURE_ADDR
-    x25519_hw_init();                        /* (simulation: ~10 s of engine + software ladder) */
+    x25519_hw_init(1);
+#else
+    x25519_hw_init(0);                       /* (Simulation: the RFC vector only, the software ladder takes minutes.) */
 #endif
+    sha256_hw_init();
 
     printf("boot: lwip_init\n");
     lwip_init();
@@ -437,6 +533,11 @@ int main(void) {
     } else {
         dhcp_start(&wan_if);
     }
+    portdet_start(&lan_if, &wan_if, cfg.wan_ip[0] ? &gw : NULL);   /* (Either port can be the WAN.) */
+#if defined(CSR_LEDS_BASE) || defined(CSR_STATLED_BASE)
+    sys_timeout(100, led_tick, NULL);
+#endif
+    keys_start();
 
     printf("boot: services\n");
     dhcpd_start(&lan_if, (192u << 24) | (168u << 16) | (10u << 8) | 100u, 100, 43200);
@@ -506,6 +607,9 @@ int main(void) {
         if (t3 - t2 > step_max[2]) step_max[2] = t3 - t2;
         if (t4 - t3 > step_max[3]) step_max[3] = t4 - t3;
 #endif
+#ifndef PC_NO_VLESS
+        pc_vless_prepare();         /* (VLESS key pairs ahead on the X25519 engine: a status read.) */
+#endif
         thermal_idle();
 #ifdef CSR_ETHPHY_MDIO_W_ADDR
         phy_poll();
@@ -538,6 +642,7 @@ int main(void) {
             thermal_stats();
             proxy_stats();
             dhcpd_stats();
+            portdet_stats();
             control_stats();
 #ifdef CSR_ETHDMA0_BASE
             { void ethdma_print_stats(void); ethdma_print_stats(); }

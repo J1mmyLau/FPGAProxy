@@ -41,6 +41,13 @@ int  pc_hw_aesgcm_present(void);
 typedef struct { const uint8_t *p; uint32_t n; } pc_piece_t;
 void pc_aead_sg_begin(uint8_t *buf, size_t len, const pc_piece_t *pieces, int npieces);
 void pc_aead_sg_end(void);
+/* For a codec handed scattered input: 1 when [buf, buf + len) is exactly the virtual buffer.
+ * pc_aead_sg_append(): bytes p[0..n) become its continuation (e.g. a trailer the AEAD must cover;
+ * the software path gathers into buf, which must have room for them). pc_aead_sg_gather(): copy
+ * it all into buf, an ordinary buffer from then on. */
+int  pc_aead_sg_is(const uint8_t *buf, size_t len);
+int  pc_aead_sg_append(const uint8_t *p, uint32_t n);
+void pc_aead_sg_gather(void);
 
 /* Called while a DMA engine runs a command of at least PC_AEAD_BUSY_MIN bytes, instead of only
  * polling it: other work that does not use the engines or the buffers of the command, a step at a

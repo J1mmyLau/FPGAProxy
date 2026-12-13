@@ -255,6 +255,55 @@ int main(int argc, char **argv) {
     CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown type rejected (%s)", err);
     bad = "rules:\n  - MATCH,nowhere\n";
     CHECK(pc_config_load(bad, &err, &line) == NULL, "unknown rule target rejected (%s)", err);
+    {   /* VLESS + REALITY: options, refusals, and the ClientHello it sends (parsed by the sniffer). */
+        const char *vl =
+            "proxies:\n"
+            "  - name: vr\n"
+            "    type: vless\n"
+            "    server: 1.2.3.4\n"
+            "    port: 443\n"
+            "    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n"
+            "    tls: true\n"
+            "    flow: \"\"\n"
+            "    servername: www.example.com\n"
+            "    client-fingerprint: chrome\n"
+            "    reality-opts:\n"
+            "      public-key: B4W8Ck_QdPiNirqjbfkHH4RSuouYqq1c-HlbN1b5ch4\n"
+            "      short-id: 0123456789abcdef\n"
+            "rules:\n  - MATCH,vr\n";
+        pc_config_t *v = pc_config_load(vl, &err, &line);
+        CHECK(v && v->n_outbounds == 1 && !strcmp(v->outbounds[0].proto->type, "vless"), "vless + reality-opts parse (%s)", v ? "ok" : err);
+        if (v) {
+            const pc_proto_t *pr = v->outbounds[0].proto;
+            void *ss = malloc(pr->sess_size);
+            pc_target_t t = {.atyp = PC_ATYP_DOMAIN, .alen = 11, .port = 443};
+            memcpy(t.addr, "example.org", 11);
+            uint8_t chb[2048], *o2; size_t ol;
+            int ok = pr->init(ss, &v->outbounds[0], &t) == 0;
+            size_t n = ok ? pr->tx(ss, NULL, 0, chb, sizeof(chb)) : 0;
+            int r = n ? pc_sniff_host(chb, n, host, sizeof(host)) : -9;
+            CHECK(n > 512 && n < 1024 && chb[0] == 0x16 && r == 1 && !strcmp(host, "www.example.com") && chb[43] == 32,
+                  "vless ClientHello: %zu bytes, SNI %s (sniffer %d)", n, r == 1 ? host : "-", r);
+            CHECK(pr->tx(ss, NULL, 0, chb, sizeof(chb)) == 0 && pr->tx_max(ss, 4096) == 0 && pr->rx_need(ss) == 5,
+                  "vless: one ClientHello, then waits for the server");
+            uint8_t sh[5] = {0x16, 3, 3, 0, 10}, body[10] = {2, 0, 0, 6, 3, 3, 0, 0, 0, 0};
+            CHECK(pr->rx(ss, sh, 5, &o2, &ol) == 5 && pr->rx(ss, body, 10, &o2, &ol) < 0, "vless: malformed ServerHello refused");
+            pc_sess_fini(pr, ss); free(ss);
+            pc_config_free(v);
+        }
+        static const char *const vbad[][2] = {
+            {"flow: xtls-rprx-direct", "flow"}, {"servername: www.example.com", "public-key"},
+            {"reality-opts: {public-key: abc, short-id: 01}", "public-key"},
+            {"reality-opts: {public-key: B4W8Ck_QdPiNirqjbfkHH4RSuouYqq1c-HlbN1b5ch4, short-id: 0g}", "short-id"},
+        };
+        for (int i = 0; i < 4; i++) {
+            char b[512];
+            snprintf(b, sizeof(b), "proxies:\n  - {name: vr, type: vless, server: a, port: 1, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, %s}\n", vbad[i][0]);
+            pc_config_t *x = pc_config_load(b, &err, &line);
+            CHECK(!x && strstr(err, vbad[i][1]), "vless refused: %s (%s)", vbad[i][0], x ? "loaded" : err);
+            if (x) pc_config_free(x);
+        }
+    }
     {   /* dialer-proxy: chained outbounds (one level), the target resolved through its group. */
         const char *ch =
             "proxies:\n"

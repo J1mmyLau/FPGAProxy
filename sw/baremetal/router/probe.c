@@ -39,10 +39,10 @@ typedef struct probe {
     const pc_proto_t *proto;
     int               ob;
     uint32_t          t0, deadline;
-    uint16_t          req_len, sent, have;
+    uint16_t          req_len, sent, have, rb_cap;
     uint8_t           connected, closed, failed, overflow;
     char              req[REQ_MAX];
-    uint8_t           rb[RB_SIZE];
+    uint8_t           rb[];           /* rb_cap bytes: RB_SIZE, or the protocol's largest first step. */
 } probe_t;
 
 static probe_t   *slot[PROBES_MAX];
@@ -81,7 +81,7 @@ static void probe_free(int i) {
         tcp_arg(p->pcb, NULL); tcp_recv(p->pcb, NULL); tcp_err(p->pcb, NULL); tcp_sent(p->pcb, NULL);
         tcp_abort(p->pcb);
     }
-    if (p->sess) pc_free(p->sess);
+    if (p->sess) { pc_sess_fini(p->proto, p->sess); pc_free(p->sess); }
     pc_free(p);
     slot[i] = NULL;
 }
@@ -100,7 +100,7 @@ static err_t p_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *b, err_t err) {
     if (!b) { if (p) p->closed = 1; return ERR_OK; }
     if (p) {
         u16_t n = b->tot_len;
-        if (n > RB_SIZE - p->have) { n = (u16_t)(RB_SIZE - p->have); p->overflow = 1; }
+        if (n > p->rb_cap - p->have) { n = (u16_t)(p->rb_cap - p->have); p->overflow = 1; }
         pbuf_copy_partial(b, p->rb + p->have, n, 0);
         p->have = (uint16_t)(p->have + n);
     }
@@ -162,7 +162,7 @@ static void step(int i) {
         if (need == PC_PASS) { finish(i, 1); return; }
         size_t take = need ? need : p->have;
         if (take > p->have) {
-            if (need > RB_SIZE || p->overflow) { finish(i, 0); return; }    /* (Not expected.) */
+            if (need > p->rb_cap || p->overflow) { finish(i, 0); return; }  /* (Not expected.) */
             break;
         }
         uint8_t *out = NULL;
@@ -189,9 +189,11 @@ static int start(int i, int ob, int k) {
     if (!rgen->ob_ok[ob]) return 0;                               /* Server name not resolved yet. */
     if (parse_url(g->url, host, sizeof(host), &port, &path) < 0 &&
         parse_url(PC_CHECK_URL, host, sizeof(host), &port, &path) < 0) return 0;
-    probe_t *p = pc_alloc(sizeof(*p));
+    size_t cap = o->proto->rx_step_max + 1024 > RB_SIZE ? o->proto->rx_step_max + 1024 : RB_SIZE;
+    probe_t *p = pc_alloc(offsetof(probe_t, rb) + cap);
     if (!p) return 0;
     memset(p, 0, offsetof(probe_t, rb));
+    p->rb_cap = (uint16_t)cap;
     slot[i] = p;
     p->ob = ob;
     p->proto = o->proto;

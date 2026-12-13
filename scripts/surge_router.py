@@ -11,8 +11,12 @@
                     which go together (rule sets s01..), and policy-map.json (surge_compare.py)
       keep.json   : Surge select groups kept as router groups (switchable through the control
                     API), {"groups": {"<Surge group>": ["<router name>", [<more members>] | null]},
-                     "proxy_as_group": {"<proxy>": "<router group>"}}: rules whose policy is that
-                    proxy itself use the router group instead (its default choice being the proxy)
+                     "proxy_as_group": {"<proxy>": "<router group>"},
+                     "extra_proxies": {"<name>": {"line": "{name: <name>, type: vless, ...}",
+                                                  "groups": ["<router group>", ...]}}}:
+                    rules whose policy is that proxy itself use the router group instead (its
+                    default choice being the proxy); extra_proxies are outbounds Surge cannot
+                    express (e.g. VLESS + REALITY), added to the router select groups named
 
 Rules: the profile's [Rule] section in order. Consecutive RULE-SETs with the same (resolved)
 policy become one rule set of the database (their DOMAIN-KEYWORD entries become rules just before
@@ -84,10 +88,12 @@ def proxy_lines(profile):
 
 def main(profile, groups_json, out, keep=None):
     os.makedirs(out, exist_ok=True)
+    extra_proxies = {}
     if keep:
         k = json.load(open(keep))
         ROUTER_GROUPS.update({g: (v[0], v[1]) for g, v in k.get("groups", {}).items()})
         PROXY_AS_GROUP.update(k.get("proxy_as_group", {}))
+        extra_proxies = k.get("extra_proxies", {})
     groups = {g["name"]: g for g in json.load(open(groups_json))["groups"]}
     proxies = proxy_lines(profile)
     managed = sorted(glob.glob(os.path.join(os.path.dirname(profile), ".managed", "*.conf")))
@@ -141,6 +147,7 @@ def main(profile, groups_json, out, keep=None):
                     members = [sel] + [m for m in extra if m != sel]
                     for m in members:
                         if m in proxies: add_proxy(m)
+                    members += [n for n, e in extra_proxies.items() if rname in e.get("groups", []) and n not in members]
                     router_groups[rname] = {"type": "select", "members": members}
                 else:                                       # url-test / fallback: router nodes only.
                     members = []
@@ -245,6 +252,7 @@ def main(profile, groups_json, out, keep=None):
         lines.append("  - " + line)
     for cc, nodes in regions.items():
         lines += ["  - " + line for _, line in nodes]
+    lines += ["  - " + e["line"] for e in extra_proxies.values()]
     lines.append("proxy-groups:")
     for cc, nodes in regions.items():
         lines.append(f"  - {{name: {cc}, type: url-test, url: '{CHECK_URL}', interval: 300, tolerance: 50, "

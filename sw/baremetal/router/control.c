@@ -13,6 +13,8 @@
  *                                and store it in SPI flash (kept across reboots); with
  *                                ?save=false only until the next reboot (trying one out)
  *   PATCH  /configs              {"mode": "rule" | "direct"}
+ *   GET    /keys                 carrier keys: pressed, events, last action (PUT {"pressed": mask}:
+ *                                simulation only)
  *   PUT    /proxies/:group       {"name": "<member>"}: select group member
  *   DELETE /connections[/:id]    close connections (e.g. to apply new rules to all)
  *   PUT    /thermal              {"temperature": C}: simulation builds only (test of throttling)
@@ -24,6 +26,7 @@
 #include "lwip/dns.h"
 #include "router.h"
 #include "pc_crypto.h"
+#include "pc_proto.h"
 #include "thermal.h"
 #include "pc_config.h"
 #include "pc_ruledb.h"
@@ -35,6 +38,7 @@
 /* Generations ---------------------------------------------------------------------------------- */
 
 static cfg_gen_t *cur;
+int cfg_mode_direct(void) { return cur && cur->cfg->mode_direct; }
 static uint32_t gen_ids, n_reloads;
 
 cfg_gen_t *cfg_current(void) { return cur; }
@@ -282,10 +286,20 @@ static int handle(const char *method, char *path, const char *req, const char *b
     *ctype = "application/json";
     if (!strcmp(path, "/") ) { ob_str(o, "{\"hello\":\"i9plus router\"}"); return 200; }
     if (!strcmp(path, "/version")) {                  /* (+ the X25519 engine's boot measurement) */
-        char v[128];
-        snprintf(v, sizeof(v), "{\"version\":\"i9plus-router\",\"meta\":false,"
-            "\"x25519\":{\"hw\":%s,\"us\":%d,\"softwareUs\":%d}}",
-            pc_x25519_hw ? "true" : "false", x25519_hw_us, x25519_sw_us);
+        char v[256];
+        int n = snprintf(v, sizeof(v), "{\"version\":\"i9plus-router\",\"meta\":false,"
+            "\"x25519\":{\"hw\":%s,\"us\":%d,\"softwareUs\":%d},"
+            "\"sha256\":{\"hw\":%s,\"cyclesPerBlock\":%d,\"softwareCycles\":%d}",
+            pc_x25519_hw ? "true" : "false", x25519_hw_us, x25519_sw_us,
+            pc_sha256_block_hw ? "true" : "false", sha256_hw_cycles, sha256_sw_cycles);
+#ifndef PC_NO_VLESS
+        /* (VLESS Vision connections whose upstream / downstream went raw, since boot.) */
+        n += snprintf(v + n, sizeof(v) - n, ",\"visionDirect\":{\"up\":%lu,\"down\":%lu}",
+            (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1]);
+#endif
+        n += snprintf(v + n, sizeof(v) - n, ",\"ports\":{\"known\":%s,\"swapped\":%s}",
+            portdet_known() ? "true" : "false", portdet_swapped() ? "true" : "false");
+        snprintf(v + n, sizeof(v) - n, "}");
         ob_str(o, v);
         return 200;
     }
@@ -405,6 +419,17 @@ static int handle(const char *method, char *path, const char *req, const char *b
     }
     if (!strncmp(path, "/connections/", 13) && !strcmp(method, "DELETE"))
         return proxy_close_one(path + 13) < 0 ? 404 : 204;
+    if (!strcmp(path, "/keys")) {            /* Keys SW0-3; PUT {"pressed": mask}: simulation only. */
+        if (!strcmp(method, "PUT")) {
+            int m = json_int(body, "pressed", -1);
+            if (m < 0 || m > 15) return 400;
+            return keys_set_sim(m) < 0 ? 404 : 204;
+        }
+        ob_need(o, 256);
+        if (o->oom) return 500;
+        o->n += keys_json(o->p + o->n, o->cap - o->n);
+        return 200;
+    }
     if (!strcmp(path, "/thermal")) {
         if (!strcmp(method, "PUT")) {
             int t = json_int(body, "temperature", -1000);

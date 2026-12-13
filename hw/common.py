@@ -111,6 +111,11 @@ def interleave_dma_bus():
 
 # X25519 engine (CSRs "x25519", crypto/x25519.py) next to the AEAD DMA engines; off: --no-x25519.
 WITH_X25519 = True
+# SHA-256 compression engine (CSRs "sha256", crypto/sha256.py; +~360 LUT): opt-in, --sha256. At
+# 107.5 MHz the SoC with it did not meet timing in 27 implementation runs (best WNS -0.063 ns, the worst
+# paths inside the CPU, none in the engine): the production bitstream stays without it. The firmware
+# uses it when the SoC has it (sha256_hw.c self-test), else the software compression.
+WITH_SHA256 = False
 
 def add_crypto(soc, stats=False):
     """ChaCha20-Poly1305 AEAD engine (CSRs "aead").
@@ -132,6 +137,9 @@ def add_crypto(soc, stats=False):
         if WITH_X25519:
             from crypto.x25519 import X25519
             soc.x25519 = X25519()
+        if WITH_SHA256:
+            from crypto.sha256 import SHA256
+            soc.sha256 = SHA256()
     else:
         from crypto.chacha20poly1305 import ChaCha20Poly1305
         soc.aead = ChaCha20Poly1305(buf_size=AEAD_BUF_SIZE)
@@ -235,7 +243,8 @@ def add_eth(soc, index, phy, phy_cd, with_timing_constraints=True, fastpath=Fals
         name = f"ethdma{index}"
         nbufs = ETH_NBUFS.get(index, 128)
         mac = ClockDomainsRenamer({"eth_tx": phy_cd + "_tx", "eth_rx": phy_cd + "_rx"})(
-            EthDMA(phy, nbufs=nbufs, fastpath=fastpath, rx_fifo_words=ETH_RX_FIFO_WORDS.get(index, 2048)))
+            EthDMA(phy, nbufs=nbufs, fastpath=fastpath, rx_fifo_words=ETH_RX_FIFO_WORDS.get(index, 2048),
+                xbar=WITH_PORT_SWAP))
         soc.add_module(name=name, module=mac)
         soc.dma_bus.add_master(name=f"{name}_rx", master=mac.rx_bus)
         soc.dma_bus.add_master(name=f"{name}_tx", master=mac.tx_bus)
@@ -248,6 +257,20 @@ def add_eth(soc, index, phy, phy_cd, with_timing_constraints=True, fastpath=Fals
         soc.add_ethernet(name="ethmac" if index == 0 else f"ethmac{index}", phy=phy, phy_cd=phy_cd,
             nrxslots=ETH_RX_SLOTS, ntxslots=ETH_TX_SLOTS,
             with_timing_constraints=with_timing_constraints, **kwargs)
+
+# Port swap (ethdma.py PortSwap, CSR "ethswap"): either port can be the WAN, the firmware finds the
+# upstream at boot (DHCP / ARP probes on both) and swaps the PHYs' MACs behind the DMA engines.
+WITH_PORT_SWAP = True
+WITH_STATUS_LEDS = True     # Carrier LEDs (add_status_leds); --no-status-leds.
+
+def add_port_swap(soc):
+    """After add_eth(0) and add_eth(1) (both with xbar=WITH_PORT_SWAP)."""
+    m = [getattr(soc, "ethdma0", None), getattr(soc, "ethdma1", None)]
+    if not WITH_PORT_SWAP or None in m:
+        return
+    from ethdma import PortSwap
+    soc.ethswap = PortSwap(m)
+    soc.add_constant("ETH_PORT_SWAP")
 
 def add_natfast(soc, enable=True):
     """NAT fast path between ethdma0 (LAN) and ethdma1 (WAN) (natfast.py, CSRs "natfast"); without
@@ -300,3 +323,36 @@ def add_xadc(soc, sys_clk_freq):
                 if isinstance(item, Instance.Parameter) and item.name == "INIT_42":
                     item.value = Constant((div & 0xff) << 8, 16)    # Config register 2: CD[15:8].
     soc.add_constant("XADC_ADCCLK_DIV", div)
+
+# Status LEDs --------------------------------------------------------------------------------------
+
+def add_status_leds(soc, pads, active_low=True):
+    """LEDs set by the firmware (CSR "statled", 1 = lit): bits 0-3 the carrier's blue LED0-3, bits 4-7
+    the RJ45 LEDs (eth 0 green, eth 0 yellow, eth 1 green, eth 1 yellow). The PHYs' own LED outputs
+    are not wired out; the firmware shows link (MDIO) and traffic (frame counters) every 100 ms."""
+    from migen import Module
+    from litex.soc.interconnect.csr import CSRStorage, AutoCSR
+    class StatusLeds(Module, AutoCSR):
+        def __init__(self):
+            self._out = CSRStorage(len(pads), description="LEDs, 1 = lit.")
+            self.comb += pads.eq(~self._out.storage if active_low else self._out.storage)
+    soc.statled = StatusLeds()
+
+def add_keys(soc, pads=None, active_low=True):
+    """Keys read by the firmware (CSR "keys", in: 1 = pressed; synchronised, debounced in software):
+    the carrier's SW0-3. Without pads (simulation) the keys are a register the firmware sets
+    (keys_sim), for the control API to press them in tests."""
+    from migen import Module, Signal
+    from migen.genlib.cdc import MultiReg
+    from litex.soc.interconnect.csr import CSRStatus, CSRStorage, AutoCSR
+    class Keys(Module, AutoCSR):
+        def __init__(self):
+            self._in = CSRStatus(4, description="Keys SW0-3, 1 = pressed.")
+            if pads is None:
+                self._sim = CSRStorage(4, description="Simulation only: the keys pressed.")
+                self.comb += self._in.status.eq(self._sim.storage)
+            else:
+                k = Signal(len(pads))
+                self.specials += MultiReg(~pads if active_low else pads, k)
+                self.comb += self._in.status.eq(k)
+    soc.keys = Keys()

@@ -32,6 +32,32 @@ ip netns exec wan ip addr add 10.0.0.1/24 dev tap1
 ip netns exec wan ip addr add 10.0.0.3/24 dev tap1     # *.nat.test (DIRECT TCP by NAT)
 ip netns exec wan ip link set tap1 up
 ip netns exec wan ip link set lo up
+# E2E_WAN_DHCP=1 (firmware configured without wan-ip): a DHCP server on the WAN side, 10.0.0.2/24.
+if [ "${E2E_WAN_DHCP:-}" = 1 ]; then
+    ip netns exec wan python3 - > $W/dhcps.log 2>&1 <<'PY' &
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tap1"); s.bind(("0.0.0.0", 67))
+ip = socket.inet_aton
+while True:
+    m, a = s.recvfrom(1500)
+    if len(m) < 240 or m[0] != 1: continue
+    o, t, i = m[240:], None, 0
+    while i + 1 < len(o) and o[i] != 255:
+        if o[i] == 0: i += 1; continue
+        if o[i] == 53: t = o[i + 2]
+        i += 2 + o[i + 1]
+    if t not in (1, 3): continue
+    r = bytearray(300); r[0:4] = b"\x02\x01\x06\x00"; r[4:8] = m[4:8]; r[10:12] = m[10:12]
+    r[16:20] = ip("10.0.0.2"); r[20:24] = ip("10.0.0.1"); r[28:44] = m[28:44]; r[236:240] = b"\x63\x82\x53\x63"
+    opts = bytes([53, 1, 2 if t == 1 else 5, 54, 4]) + ip("10.0.0.1") + bytes([51, 4]) + struct.pack(">I", 3600) \
+        + bytes([1, 4]) + ip("255.255.255.0") + bytes([3, 4]) + ip("10.0.0.1") + bytes([6, 4]) + ip("10.0.0.1") + b"\xff"
+    r[240:240 + len(opts)] = opts
+    s.sendto(bytes(r), ("255.255.255.255", 68))
+    print("dhcp", "offer" if t == 1 else "ack", m[28:34].hex(), flush=True)
+PY
+fi
 echo hello > www/hello.txt
 head -c $((MB * 1048576)) /dev/urandom > www/blob
 W_() { ip netns exec wan "$@"; }
@@ -89,12 +115,60 @@ l.bind(("10.0.0.1", 8391)); l.listen(64)
 while True:
     c, _ = l.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
 PY
+# REALITY camouflage sites (threaded TLS 1.3 servers, one cipher suite each).
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=www.example.test \
+    -keyout $W/site.key -out $W/site.crt > /dev/null 2>&1
+for s in "9443 TLS_AES_128_GCM_SHA256" "9444 TLS_CHACHA20_POLY1305_SHA256"; do
+    set -- $s
+    printf 'openssl_conf = c\n[c]\nssl_conf = s\n[s]\nsystem_default = d\n[d]\nCiphersuites = %s\n' $2 > $W/site$1.cnf
+    OPENSSL_CONF=$W/site$1.cnf W_ python3 - $1 $W/site.crt $W/site.key > $W/site$1.log 2>&1 <<'PY' &
+import socket, ssl, sys, threading
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("10.0.0.1", int(sys.argv[1]))); s.listen(64)
+def h(c):
+    try:
+        c.settimeout(600); t = ctx.wrap_socket(c, server_side=True); t.recv(4096)
+        t.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsite"); t.close()
+    except Exception: c.close()
+while True: threading.Thread(target=h, args=(s.accept()[0],), daemon=True).start()
+PY
+done
+# HTTPS (TLS 1.3) on 0.0.0.0:443, also at 203.0.113.33 / .35: the inner connection of the VLESS
+# Vision tests (a TLS client without SNI: the proxy's target stays that address).
+W_ ip addr add 203.0.113.33/32 dev lo; W_ ip addr add 203.0.113.35/32 dev lo
+W_ python3 - $W/site.crt $W/site.key > /dev/null 2>&1 <<'PY' &
+import hashlib, http.server, os, ssl, sys
+os.chdir("/tmp/e2e/www")
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):
+        n, h = int(self.headers["Content-Length"]), hashlib.md5()
+        while n:
+            b = self.rfile.read(min(n, 65536)); h.update(b); n -= len(b)
+        r = h.hexdigest().encode(); self.send_response(200)
+        self.send_header("Content-Length", str(len(r))); self.end_headers(); self.wfile.write(r)
+    def log_message(self, *a): pass
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+s = http.server.ThreadingHTTPServer(("0.0.0.0", 443), H)
+s.socket = ctx.wrap_socket(s.socket, server_side=True)
+s.serve_forever()
+PY
 cat > $W/sb.json <<'JSON'
 {"log": {"level": "warn"},
  "inbounds": [
   {"type": "vmess", "listen": "10.0.0.1", "listen_port": 10086, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "alterId": 0}]},
   {"type": "socks", "listen": "10.0.0.1", "listen_port": 1080, "users": [{"username": "u1", "password": "pw2"}]},
-  {"type": "http", "listen": "10.0.0.1", "listen_port": 3128}],
+  {"type": "http", "listen": "10.0.0.1", "listen_port": 3128},
+  {"type": "vless", "listen": "10.0.0.1", "listen_port": 8443, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "flow": ""}],
+   "tls": {"enabled": true, "server_name": "www.example.test", "reality": {"enabled": true, "handshake": {"server": "10.0.0.1", "server_port": 9443},
+     "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}},
+  {"type": "vless", "listen": "10.0.0.1", "listen_port": 8444, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "flow": ""}],
+   "tls": {"enabled": true, "server_name": "www.example.test", "reality": {"enabled": true, "handshake": {"server": "10.0.0.1", "server_port": 9444},
+     "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}},
+  {"type": "vless", "listen": "10.0.0.1", "listen_port": 8445, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "flow": "xtls-rprx-vision"}],
+   "tls": {"enabled": true, "server_name": "www.example.test", "reality": {"enabled": true, "handshake": {"server": "10.0.0.1", "server_port": 9443},
+     "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}}],
  "outbounds": [{"type": "direct"}]}
 JSON
 W_ sing-box run -c $W/sb.json > $W/sb.log 2>&1 &
@@ -200,6 +274,83 @@ print(socket.inet_ntoa(d.recvfrom(512)[0][-4:]))" 2>&1)
     console | grep -aq "perf: dl.nat.test DIRECT-NAT" && ok "DIRECT by NAT: not through the proxy (perf: DIRECT-NAT)" || bad "no DIRECT-NAT flow"
 }
 if [ "$ONLY" = nat ]; then nat_tests; fi
+# Port roles (portdet.c, hw PortSwap): with E2E_SWAP=1 the simulator has PHY 0 on the WAN side; the
+# router finds the upstream (the static WAN's gateway answers its ARP probe on the LAN side) and
+# swaps the PHYs; its DHCP server answers once the roles are known.
+swap_tests() {
+    local want=false r pr
+    [ "${E2E_SWAP:-}" = 1 ] && want=true
+    # (The roles take a few probe rounds: up to minutes of real time here.)
+    for i in $(seq 1 60); do
+        pr=$(curl -s -m 120 -H "Authorization: Bearer i9-api-secret" http://192.168.10.1:9090/version | grep -o '"ports":{[^}]*}')
+        echo "$pr" | grep -q '"known":true' && break
+        sleep 5
+    done
+    # VMess first: its timestamps are checked against the server's clock, and the simulated clock falls behind.
+    r=$($C http://203.0.113.20/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via vm1 (ports swapped $want)" || bad "vm1: '$r'"
+    echo "$pr" | grep -q "\"known\":true,\"swapped\":$want" \
+        && ok "ports: roles found, swapped $want ($(console | tr -d '\r' | grep -a "^ports: " | paste -sd'|'))" \
+        || bad "ports: $pr, want swapped $want ($(console | tr -d '\r' | grep -a "^ports: " | paste -sd'|'))"
+    r=$(python3 - <<'PY'
+import os, socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tap0"); s.bind(("0.0.0.0", 68)); s.settimeout(60)
+mac, xid = b"\x02\x00\x5e" + os.urandom(3), os.urandom(4)
+m = bytes([1, 1, 6, 0]) + xid + bytes(20) + mac + bytes(10 + 192) + b"\x63\x82\x53\x63\x35\x01\x01\xff"
+for _ in range(10):                     # (a client resends its DISCOVER too)
+    s.sendto(m, ("255.255.255.255", 67))
+    try:
+        while True:
+            r, a = s.recvfrom(1500)
+            if r[4:8] == xid and r[0] == 2: break
+        print(socket.inet_ntoa(r[16:20]), a[0]); break
+    except socket.timeout: pass
+PY
+)
+    case "$r" in "192.168.10.1"[0-9][0-9]" 192.168.10.1") ok "LAN DHCP server answers on the LAN side (offer $r)";; *) bad "dhcp on the LAN side: '$r'";; esac
+    r=$($C http://10.0.0.1/hello.txt); [ "$r" = hello ] && ok "TCP DIRECT through the router (ports swapped $want)" || bad "direct: '$r'"
+    [ "$(udp a.udp-ss.test 5)" = 5 ] && ok "UDP via ss1 (ports swapped $want)" || bad "udp via ss1"
+    [ "${E2E_WAN_DHCP:-}" = 1 ] && echo "    WAN DHCP server: $(paste -sd' ' $W/dhcps.log)"
+    nat_tests
+}
+if [ "$ONLY" = swap ]; then swap_tests; fi
+keys_tests() {
+    # Carrier keys (keys.c), pressed through the simulation register (PUT /keys). Run with
+    # E2E_CFLAGS=-DKEY_LONG_MS=300: a long press is then ~2 min of real time here. A short press:
+    # held until the firmware's debounced state shows it, then released.
+    local A="Authorization: Bearer i9-api-secret" U=http://192.168.10.1:9090
+    kget() { curl -s -m 120 -H "$A" $U/keys; }
+    kput() { curl -s -m 120 -X PUT -H "$A" -d "{\"pressed\":$1}" $U/keys; }
+    kev() { kget | grep -o '"events":[0-9]*' | cut -d: -f2; }
+    press() {   # <mask> short|long: 0 when the firmware did an action for it
+        local e0 i; e0=$(kev); kput $1
+        if [ "$2" = short ]; then
+            for i in $(seq 1 60); do kget | grep -q "\"pressed\":$1," && break; sleep 2; done
+            kput 0
+        fi
+        for i in $(seq 1 120); do [ "$(kev)" != "$e0" ] && break; sleep 3; done
+        kput 0
+        [ "$(kev)" != "$e0" ]
+    }
+    mode() { curl -s -m 120 -H "$A" $U/configs | grep -o '"mode":"[a-z]*"' | cut -d'"' -f4; }
+    sel() { curl -s -m 120 -H "$A" $U/proxies/SEL | grep -o '"now":"[^"]*"' | cut -d'"' -f4; }
+    local m0 m1 m2 s0 s1 s2
+    m0=$(mode); press 1 short; m1=$(mode); press 1 short; m2=$(mode)
+    [ "$m0/$m1/$m2" = rule/direct/rule ] && ok "key SW0: mode rule -> direct -> rule ($(kget | grep -o '"last":"[^"]*"'))" \
+        || bad "key SW0: mode $m0 -> $m1 -> $m2"
+    s0=$(sel); press 2 short; s1=$(sel); press 2 long; s2=$(sel)
+    [ "$s0/$s1/$s2" = ss1/REJECT/ss1 ] && ok "key SW1: group SEL ss1 -> next (REJECT) -> first (ss1) by a long press" \
+        || bad "key SW1: SEL $s0 -> $s1 -> $s2"
+    local i k=no
+    if press 4 short; then
+        for i in $(seq 1 60); do curl -s -m 120 -H "$A" $U/version | grep -q '"known":true,"swapped":false' && { k=yes; break; }; sleep 5; done
+    fi
+    [ $k = yes ] && ok "key SW2: the ports' roles found again ($(console | tr -d '\r' | grep -a "^ports: " | tail -2 | paste -sd'|'))" \
+        || bad "key SW2: $(kget)"
+    r=$($C http://10.0.0.1/hello.txt); [ "$r" = hello ] && ok "TCP DIRECT after the keys" || bad "direct after keys: '$r'"
+}
+if [ "$ONLY" = keys ]; then keys_tests; fi
 chain_tests() {
     # Chained outbounds: home (dialer-proxy: ss1) and home2 (through the group SEL -> ss1): the
     # router's connection to the chained proxy goes through the loopback and is relayed by ss1.
@@ -213,6 +364,41 @@ chain_tests() {
         && ok "chain: two connections (home -> loopback, hop -> ss1)" || bad "chain: no home / ss1 hop perf lines"
 }
 if [ "$ONLY" = chain ]; then chain_tests; fi
+vless_tests() {
+    # VLESS + REALITY: TLS 1.3 client, X25519 on the engine, records on the AES-GCM / ChaCha engines.
+    r=$($C http://203.0.113.33/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via VLESS + REALITY (TLS_AES_128_GCM_SHA256) -> sing-box" || bad "vless: '$r'"
+    $C -o $W/blob.vl http://203.0.113.33/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vl && ok "${MB} MB download through VLESS + REALITY (AES-GCM engine) intact" || bad "vless download"
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.34/upload -H "Host: 10.0.0.1")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through VLESS + REALITY (TLS_CHACHA20_POLY1305_SHA256, ChaCha engine; md5 verified)" || bad "vless chacha upload: '$r'"
+    # XTLS Vision: HTTPS (TLS 1.3) inside, raw after the inner handshake; the same through vl.
+    local t
+    r=$(W_ curl -sk -m 60 https://203.0.113.35/hello.txt)
+    [ "$r" = hello ] && ok "inner HTTPS server answers on the WAN side" || bad "inner HTTPS server: '$r'"
+    for v in "35 vlv" "33 vl"; do
+        set -- $v
+        t=$($C -k -w '%{time_total}' -o $W/blob.s$2 https://203.0.113.$1/blob; echo " rc $?")
+        cmp -s www/blob $W/blob.s$2 && ok "${MB} MB HTTPS download (TLS 1.3 inside) through $2 intact (${t% rc*} s real time)" \
+            || { bad "$2 https download (${t})"; grep -i "error\|fail" $W/sb.log | tail -3; }
+        sleep 3
+    done
+    r=$($C -k -X POST --data-binary @www/blob https://203.0.113.35/upload)
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB HTTPS upload through VLESS Vision (md5 verified)" || bad "vision upload: '$r'"
+    r=$($C http://203.0.113.35/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "plain HTTP through VLESS Vision (padding, then end)" || bad "vision http: '$r'"
+    sleep 3
+    # (The console's statistics come every 2 s of simulated time, ~15 min here: the API has them now.)
+    r=$(curl -s -m 600 -H "Authorization: Bearer i9-api-secret" http://192.168.10.1:9090/version | grep -o '"visionDirect":{[^}]*}')
+    echo "$r" | grep -q '"up":[1-9][0-9]*,"down":[1-9]' \
+        && ok "vision: connections went raw after the inner TLS 1.3 handshake: $r" || bad "vision: no direct switch ($r)"
+}
+if [ "$ONLY" = vless ]; then
+    vless_tests
+    for i in $(seq 1 30); do     # (Checked by the rounds of group VLG.)
+        r=$(curl -s -m 600 -H "Authorization: Bearer i9-api-secret" http://192.168.10.1:9090/proxies/vl/delay)
+        echo "$r" | grep -q '"delay":[1-9]' && break; sleep 10
+    done
+    echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/vl/delay $r (health check through VLESS + REALITY)" || bad "vless delay api: $r"
+    sleep 3; console | grep -a "perf: .* vl\|x25519\|sha256\|vless" | tail -8
+fi
 # Thermal protection: the die temperature (XADC; in simulation a stand-in register the firmware
 # sets through PUT /thermal) and the throttling states with their hysteresis (limit 80 C).
 thermal_tests() {
@@ -274,6 +460,42 @@ loss_tests() {
     NS= lossy tap0 ingress sport 80; NS=W_ lossy tap1 ingress dport 80; NS=W_ lossy tap1 ingress dport 8388
     loss_round "what the router sends" ingress
     tc filter del dev tap0 ingress; W_ tc filter del dev tap1 ingress
+    # Tail loss (tail loss probe, lwip-patches/0013): 6 responses of one data frame each (700 B: IP
+    # length 512..1023, which nothing else here has) on one kept-alive connection (HTTP/1.1 server on
+    # 8080), every second of those frames lost on the way from the router. Nothing comes after such
+    # a frame (the next request waits for it), so no duplicate ACK; without the probe each waits for
+    # the retransmission time-out. (Closing connections do not show it: the FIN behind the lost frame
+    # brings a SACK, and 0012's early retransmit repairs it.)
+    head -c 700 www/blob > www/small; head -c 65536 www/blob > www/b64k
+    W_ python3 - > /dev/null 2>&1 <<'PY' &
+import http.server, os
+os.chdir("/tmp/e2e/www")
+class H(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+PY
+    for i in $(seq 1 50); do W_ curl -s -o /dev/null -m 2 http://127.0.0.1:8080/small && break; sleep 0.2; done
+    local n=0 t0 t1 c0 c1 d
+    tlc() {     # The loss counters, from the perf line of a 64 KB transfer (printed from 64 KB on).
+        $C -o $W/b64k http://10.0.0.1/b64k; sleep 3
+        console | grep -a "perf: 10.0.0.1 DIRECT" | tail -1 | grep -o "rto [0-9]* tlp [0-9]*"
+    }
+    c0=$(tlc)
+    tc filter add dev tap0 ingress protocol ip prio 1 u32 match ip protocol 6 0xff match ip sport 8080 0xffff \
+        match u16 0x0200 0xfe00 at 2 action gact pass random determ drop 2
+    t0=$(date +%s.%N)
+    local conns=$($C -w '%{num_connects}\n' $(for i in $(seq 1 6); do echo "-o $W/small.$i http://10.0.0.1:8080/small"; done) | awk '{ s += $1 } END { print s }')
+    t1=$(date +%s.%N)
+    for i in $(seq 1 6); do cmp -s www/small $W/small.$i && n=$((n + 1)); done
+    d=$(tc -s filter show dev tap0 ingress | grep -o 'dropped [0-9]*' | head -1)
+    tc filter del dev tap0 ingress
+    c1=$(tlc)
+    set -- $c0; local r0=$2 p0=$4; set -- $c1
+    echo "    response frames $d; connections $conns; time-outs +$(($2 - r0)), probes +$(($4 - p0))"
+    [ $n = 6 ] && [ "$conns" = 1 ] && [ $(($4 - p0)) -ge 1 ] && [ $(($2 - r0)) = 0 ] \
+        && ok "tail loss: 6 short responses on one connection intact in $(awk "BEGIN { printf \"%.1f\", $t1 - $t0 }") s real time, lost tails resent by the probe (+$(($4 - p0))), no time-out" \
+        || bad "tail loss: $n/6 intact, '$c0' -> '$c1'"
     # What the router receives (from the server in downloads, from the client in uploads): its
     # out-of-order queue and SACKs. (One segment per packet: tc sees the TAPs' egress before GSO
     # splits the senders' 64 KB packets.)
@@ -293,7 +515,7 @@ settle() {
     else sleep 5; fi
 }
 if [ "$ONLY" = perf ]; then
-    for t in "20 vm1" "25 vmaes" "10 ss1" "24 ssaes"; do
+    for t in "20 vm1" "25 vmaes" "10 ss1" "24 ssaes" "33 vl" "34 vlcc"; do
         set -- $t
         t=$($C -w '%{time_total}' -o $W/blob.$2 http://203.0.113.$1/blob -H "Host: 10.0.0.1")
         cmp -s www/blob $W/blob.$2 && ok "${MB} MB download through $2 intact (${t} s real time)" || bad "$2 download"
@@ -310,7 +532,7 @@ if [ "$ONLY" = perf ]; then
     nat_tests
     settle
 fi
-if [ "$ONLY" != conc ] && [ "$ONLY" != nat ] && [ "$ONLY" != perf ] && [ "$ONLY" != thermal ] && [ "$ONLY" != loss ] && [ "$ONLY" != chain ]; then
+if [ "$ONLY" != conc ] && [ "$ONLY" != nat ] && [ "$ONLY" != perf ] && [ "$ONLY" != thermal ] && [ "$ONLY" != loss ] && [ "$ONLY" != chain ] && [ "$ONLY" != vless ] && [ "$ONLY" != swap ] && [ "$ONLY" != keys ]; then
 # Clock-dependent protocols first (the simulated clock runs far slower than the servers' clocks).
 r=$($C http://203.0.113.20/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via VMess (AEAD, chacha20-poly1305) -> sing-box" || bad "vmess: '$r'"
 r=$($C http://203.0.113.21/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks 2022 (blake3-chacha20) -> ssserver" || bad "ss2022: '$r'"
@@ -328,6 +550,7 @@ r=$($C -X POST --data-binary @www/blob http://203.0.113.26/upload -H "Host: 10.0
 $C -o $W/blob.ssaes http://203.0.113.24/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.ssaes && ok "${MB} MB download through Shadowsocks aes-256-gcm (AES-GCM engine) intact" || bad "ss aes download"
 r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1")
 [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Shadowsocks aes-256-gcm (md5 verified)" || bad "ss aes upload: '$r'"
+vless_tests
 r=$($C http://203.0.113.22/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via SOCKS5 (user/password) -> sing-box" || bad "socks5: '$r'"
 r=$($C http://203.0.113.23/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via HTTP CONNECT -> sing-box" || bad "http: '$r'"
 r=$(udp a.udp-ss.test 10); [ "$r" = 10 ] && ok "UDP via Shadowsocks (AEAD): 10/10 echoed" || bad "udp ss: $r/10"
@@ -390,6 +613,7 @@ r=$($C http://203.0.113.31/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && o
 r=$($C http://203.0.113.32/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "fallback group routes through ssaes" || bad "fallback route: '$r'"
 r=$(A -o /dev/null -w '%{http_code}' $API/proxies/ssdead/delay); [ "$r" = 408 ] && ok "API: /proxies/ssdead/delay -> 408 Timeout" || bad "delay api dead: $r"
 r=$(A $API/proxies/AUTO/delay); echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/AUTO/delay $r" || bad "delay api: $r"
+r=$(A $API/proxies/vl/delay); echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/vl/delay $r (health check through VLESS + REALITY, group VLG)" || bad "vless delay api: $r"
 r=$($C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "before reload: 203.0.113.42 -> MATCH ss1" || bad "pre-reload: '$r'"
 A $API/configs/raw > $W/cfg.yaml
 sed 's/^rules:$/rules:\n  - IP-CIDR,203.0.113.42\/32,REJECT/' $W/cfg.yaml > $W/cfg2.yaml

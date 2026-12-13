@@ -110,11 +110,16 @@ static inline int err_class(err_t e) { return e == ERR_RST ? 0 : e == ERR_ABRT ?
 static uint32_t kill_pending;
 static uint32_t wnd_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
 static uint64_t bytes_up, bytes_down;
+#if LWIP_TCP_SACK_RECOVERY && TCP_TLP
+#define TLP_COUNT tcp_stat_tlp
+#else
+#define TLP_COUNT 0
+#endif
 
 /* Shared buffers. enc sits 2 bytes past a word boundary: a protocol chunk's payload after a 2-byte
  * length (+ 16-byte tag, + 32-byte salt for the first one) is then 4-byte aligned, as the crypto
  * DMA requires (else it bounces). The scratch buffer holds one decoded step. */
-static uint32_t enc_words[ENC_BUF / 4 + 64], tmp_words[ENC_BUF / 4];
+static uint32_t enc_words[ENC_BUF / 4 + 64], tmp_words[ENC_BUF / 4 + 16];   /* (tmp: room for a trailer.) */
 static uint32_t scratch_words[SMALL_STEP / 4 + 16];
 static uint32_t snap_words[PC_SESS_MAX / 4];
 #define enc     ((uint8_t *)enc_words + 2)
@@ -269,7 +274,7 @@ static void conn_kill_now(pconn_t *pc) {
 #endif
         printf("perf: %s %s up %lu B down %lu B in %lu kcycles (rtt %lu us, window %lu KB, send buffer %lu KB"
 #if LWIP_TCP_SACK_RECOVERY
-            ", losses so far: fast %lu holes %lu rto %lu busy %lu lost %lu; received out of order %lu dup %lu"
+            ", losses so far: fast %lu holes %lu rto %lu tlp %lu busy %lu lost %lu; received out of order %lu dup %lu"
             ", queued at the end %lu, walks %lu steps %lu"
 #endif
             ")\n",
@@ -280,9 +285,9 @@ static void conn_kill_now(pconn_t *pc) {
             (unsigned long)((TCP_SND_BUF + pc->s_extra) >> 10)
 #if LWIP_TCP_SACK_RECOVERY
             , (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
-            (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost, (unsigned long)tcp_stat_rx_ooo,
-            (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_oo_fast, (unsigned long)tcp_stat_oo_walks,
-            (unsigned long)tcp_stat_oo_steps
+            (unsigned long)TLP_COUNT, (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost,
+            (unsigned long)tcp_stat_rx_ooo, (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_oo_fast,
+            (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps
 #endif
             );
 #ifdef I9_PROFILE
@@ -305,7 +310,7 @@ static void conn_reap(void) {
         pconn_t *pc = *pp;
         if (pc->state != S_DEAD || pc->pend) { pp = &pc->next; continue; }   /* (Pending: next reap.) */
         *pp = pc->next;
-        if (pc->sess) pc_free(pc->sess);
+        if (pc->sess) { pc_sess_fini(pc->proto, pc->sess); pc_free(pc->sess); }
         cfg_release(pc->gen);
         pc_free(pc);
         n_active--;
@@ -450,8 +455,9 @@ static int pump_up(pconn_t *pc) {
         /* Large chunks: encrypt into a dedicated pbuf and hand slices zero-copy to lwIP. */
         struct pbuf *tx = NULL;
         uint8_t *ebuf = enc;
-        if (take >= 256) {     /* (Room for a first step's protocol header: up to ~350 + obfs 384.) */
-            size_t need_out = take + 1024;
+        if (take >= 256) {     /* (Room for a first step's protocol header: up to ~350 + obfs 384;
+                                  the protocol's own bound when larger: cap - m, Vision padding.) */
+            size_t need_out = take + (m < cap && cap - m > 1024 ? cap - m : 1024);
             if (need_out > cap) need_out = cap;
             tx = pbuf_alloc(PBUF_RAW, (u16_t)(need_out + 2), PBUF_RAM);
             if (tx && tx->next == NULL) ebuf = (uint8_t *)tx->payload + 2;
@@ -641,7 +647,8 @@ static int pump(pconn_t *pc) {
     else {
         busy_out = pc->c;
         if (pump_down(pc) < 0) rc = -1;
-        else if (pc->proto && pc->c_len) {                 /* A reply may have unblocked it. */
+        else if (pc->proto && (pc->c_len || (pc->proto->tx_want && pc->proto->tx_want(pc->sess)))) {
+            /* A reply may have unblocked it (or made protocol bytes to send, e.g. a TLS flight). */
             busy_out = pc->r;
             if (pump_up(pc) < 0) rc = -1;
         }
@@ -1061,6 +1068,9 @@ void proxy_poll(void) {
     conn_reap();
 }
 
+/* For the status LED: proxied connections open, and payload bytes moved so far (wrapping). */
+uint32_t proxy_activity(uint32_t *bytes) { *bytes = (uint32_t)(bytes_up + bytes_down); return n_active; }
+
 void proxy_stats(void) {
     printf("proxy: %lu active (peak %lu), %lu total, %lu rejected, %lu evicted, %lu failed, %lu paused, "
         "up %lu KB, down %lu KB, heap %lu KB free\n",
@@ -1092,13 +1102,18 @@ void proxy_stats(void) {
         (unsigned long)n_codec, (unsigned long)n_idle);
 #if LWIP_TCP_SACK_RECOVERY
     printf("tcp losses: %lu fast retransmits, %lu SACK holes resent, %lu retransmission time-outs, "
-        "%lu put off (segment held by the driver), %lu resent pieces lost again; received %lu segments "
+        "%lu tail loss probes, %lu put off (segment held by the driver), %lu resent pieces lost again; received %lu segments "
         "out of order, %lu duplicates, %lu outside the window; out-of-order queue: %lu segments queued at "
         "its end directly, %lu walks, %lu steps\n",
         (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
-        (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost, (unsigned long)tcp_stat_rx_ooo,
-        (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_rx_oow, (unsigned long)tcp_stat_oo_fast,
+        (unsigned long)TLP_COUNT, (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost,
+        (unsigned long)tcp_stat_rx_ooo, (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_rx_oow, (unsigned long)tcp_stat_oo_fast,
         (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps);
+#endif
+#ifndef PC_NO_VLESS
+    if (pc_vless_direct[0] | pc_vless_direct[1])
+        printf("vless vision: %lu connections went direct (raw) upstream, %lu downstream\n",
+            (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1]);
 #endif
     udp_proxy_stats();
     tcp_nat_stats();

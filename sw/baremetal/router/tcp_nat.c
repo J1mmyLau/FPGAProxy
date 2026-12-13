@@ -99,7 +99,7 @@ static tnat_t *find_wan(uint16_t wport) {
 #define HW_N 512
 static tnat_t  *hw_owner[HW_N];
 #define HW_IDLE_MS 2000
-static uint32_t hw_flows, hw_total, hw_busy, hw_evicted, hw_wan_ip;
+static uint32_t hw_flows, hw_total, hw_busy, hw_evicted, hw_wan_ip, hw_nowan, hw_flushes;
 
 static inline unsigned hw_index(uint32_t x) { return (x ^ x >> 9 ^ x >> 18 ^ x >> 27) & (HW_N - 1); }
 /* One's complement delta (RFC 1624: sum of ~m + m') of a 32-bit field, memory-order halfwords. */
@@ -157,7 +157,8 @@ static void hw_install(tnat_t *e, const struct eth_addr *wan_dmac) {
     uint32_t wip = netif_ip4_addr(wan_if)->addr;
     unsigned h0 = hw_index(e->cip ^ e->dip ^ (e->cport | (uint32_t)e->dport << 16));
     unsigned h1 = hw_index(e->dip ^ (e->dport | (uint32_t)e->wport << 16));
-    if (h0 == h1 || wip != hw_wan_ip) { hw_busy++; return; }
+    if (wip != hw_wan_ip) { hw_nowan++; return; }       /* (Until tcp_nat_poll gives the hardware the address.) */
+    if (h0 == h1) { hw_busy++; return; }
     if (hw_owner[h0] || hw_owner[h1]) {                 /* Idle holders go back to software. */
         uint32_t now = i9_now_ms();
         if (!hw_slot_idle(h0, now) || !hw_slot_idle(h1, now)) { hw_busy++; return; }
@@ -440,16 +441,20 @@ int tcp_nat_icmp(struct pbuf *p, struct netif *inp) {
 }
 
 void tcp_nat_poll(void) {
-    uint32_t now = i9_now_ms();
-    if (now - last_sweep < SWEEP_MS) return;
-    last_sweep = now;
 #ifdef CSR_NATFAST_BASE
-    if (wan_if && netif_ip4_addr(wan_if)->addr != hw_wan_ip) {   /* New WAN address: old mappings are void. */
-        tcp_nat_flush();
+    /* Every pass (the address comes from DHCP at any time): the fast path's WAN address. A changed
+     * address voids the mappings (their peers know the old one); a first one does not: the mappings
+     * made since it came (in software until now) are good, and were cut when this ran 100 ms later
+     * (a NAT upload right after the DHCP lease stalled). */
+    if (wan_if && netif_ip4_addr(wan_if)->addr != hw_wan_ip) {
+        if (hw_wan_ip) { tcp_nat_flush(); hw_flushes++; }
         hw_wan_ip = netif_ip4_addr(wan_if)->addr;
         natfast_wan_ip_write(hw_wan_ip);
     }
 #endif
+    uint32_t now = i9_now_ms();
+    if (now - last_sweep < SWEEP_MS) return;
+    last_sweep = now;
     for (int k = 0; k < SWEEP_N; k++, sweep_pos = (sweep_pos + 1) & (TN_BUCKETS - 1)) {
         for (tnat_t *e = by_wan[sweep_pos], *n; e; e = n) {
             n = e->wnext;
@@ -475,10 +480,16 @@ void tcp_nat_stats(void) {
         (unsigned long)n_flows, (unsigned long)peak_flows, (unsigned long)n_total, (unsigned long)n_fallback,
         (unsigned long)n_arp_miss, (unsigned long)n_icmp, (unsigned long)(bytes_up >> 10), (unsigned long)(bytes_down >> 10));
 #ifdef CSR_NATFAST_BASE
+    char wa[16] = "-", ha[16];
+    ip4_addr_t h; h.addr = hw_wan_ip;
+    if (wan_if) ip4addr_ntoa_r(netif_ip4_addr(wan_if), wa, sizeof(wa));
+    ip4addr_ntoa_r(&h, ha, sizeof(ha));
     printf("nat fast path: %lu flows in hardware, %lu total, %lu idle ones moved back to software, "
-        "%lu packets left in software (slot taken), frames forwarded %lu up, %lu down\n",
+        "%lu packets left in software (slot taken), frames forwarded %lu up, %lu down | WAN %s (hardware %s), "
+        "%lu packets before the hardware had it, %lu address changes\n",
         (unsigned long)hw_flows, (unsigned long)hw_total, (unsigned long)hw_evicted, (unsigned long)hw_busy,
-        (unsigned long)natfast_fwd0_read(), (unsigned long)natfast_fwd1_read());
+        (unsigned long)natfast_fwd0_read(), (unsigned long)natfast_fwd1_read(),
+        wa, ha, (unsigned long)hw_nowan, (unsigned long)hw_flushes);
 #endif
 }
 

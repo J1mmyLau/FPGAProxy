@@ -18,6 +18,17 @@ void pc_aead_sg_begin(uint8_t *buf, size_t len, const pc_piece_t *pieces, int np
 }
 void pc_aead_sg_end(void) { sg.buf = 0; }
 
+int pc_aead_sg_is(const uint8_t *buf, size_t len) { return sg.buf && sg.buf == buf && sg.len == len; }
+
+static pc_piece_t sg_ext[64];
+int pc_aead_sg_append(const uint8_t *p, uint32_t n) {
+    if (!sg.buf || sg.n >= (int)(sizeof(sg_ext) / sizeof(sg_ext[0]))) return -1;
+    if (sg.p != sg_ext) memcpy(sg_ext, sg.p, (size_t)sg.n * sizeof(pc_piece_t));
+    sg_ext[sg.n].p = p; sg_ext[sg.n].n = n;
+    sg.p = sg_ext; sg.n++; sg.len += n;
+    return 0;
+}
+
 int (*pc_aead_busy_hook)(int first);
 uint32_t pc_aead_wait_cycles, pc_aead_waits;
 uint32_t pc_cycles(void) __attribute__((weak));        /* (Platform's cycle counter, if any.) */
@@ -51,6 +62,10 @@ static void sg_fill(const uint8_t *p, size_t n) {
     if (a < s0) a = s0;
     if (b > s1) b = s1;
     if (a < b) sg_read(sg.buf + (a - s0), a - s0, b - a);
+}
+
+void pc_aead_sg_gather(void) {
+    if (sg.buf) { sg_read(sg.buf, 0, sg.len); sg.buf = 0; }
 }
 
 /* Software AEAD inputs. */
@@ -397,15 +412,18 @@ static void ag_run(const uint8_t *key, size_t klen, const uint8_t *nonce, const 
     for (int i = 0; i < 4; i++) { uint32_t v = ag_csr[PC_AESGCM_REG_TAG0 + i]; memcpy(tag + 4 * i, &v, 4); }
 }
 
+/* AAD the engine cannot take: longer than its 16-bit length, or unaligned (without byte-address DMA)
+ * and longer than the bounce buffer. (A TLS ClientHello, REALITY's session id AAD: ~600 bytes.) */
+#define AG_SW(ad, adlen) ((adlen) > 65535 || ((adlen) > sizeof(ad_bounce) && !DMA_OK(ad, ad)))
 #define AES_GCM_HW(bits, klen) \
     static void h##bits##_seal(const uint8_t *key, const uint8_t *nonce, const uint8_t *ad, size_t adlen, \
                                const uint8_t *in, size_t len, uint8_t *out, uint8_t *tag) { \
-        if (adlen > 64 || len > 65535) { a##bits##_seal(key, nonce, ad, adlen, in, len, out, tag); return; } \
+        if (AG_SW(ad, adlen) || len > 65535) { a##bits##_seal(key, nonce, ad, adlen, in, len, out, tag); return; } \
         ag_run(key, klen, nonce, ad, adlen, in, len, out, tag, 0); } \
     static int h##bits##_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *ad, size_t adlen, \
                               const uint8_t *in, size_t len, const uint8_t *tag, uint8_t *out) { \
         uint8_t calc[16]; \
-        if (adlen > 64 || len > 65535) return a##bits##_open(key, nonce, ad, adlen, in, len, tag, out); \
+        if (AG_SW(ad, adlen) || len > 65535) return a##bits##_open(key, nonce, ad, adlen, in, len, tag, out); \
         sg_fill(tag, 16); \
         ag_run(key, klen, nonce, ad, adlen, in, len, out, calc, 1); \
         return pc_memneq(calc, tag, 16) ? -1 : 0; } \
