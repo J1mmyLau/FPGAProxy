@@ -13,7 +13,8 @@
                     API), {"groups": {"<Surge group>": ["<router name>", [<more members>] | null]},
                      "proxy_as_group": {"<proxy>": "<router group>"},
                      "extra_proxies": {"<name>": {"line": "{name: <name>, type: vless, ...}",
-                                                  "groups": ["<router group>", ...]}}}:
+                                                  "groups": ["<router group>", ...]}},
+                     "process": {"<app, e.g. ChatGPT.app>": ["DOMAIN-SUFFIX,<domain>", ...]}}:
                     rules whose policy is that proxy itself use the router group instead (its
                     default choice being the proxy); extra_proxies are outbounds Surge cannot
                     express (e.g. VLESS + REALITY), added to the router select groups named
@@ -21,8 +22,10 @@
 Rules: the profile's [Rule] section in order. Consecutive RULE-SETs with the same (resolved)
 policy become one rule set of the database (their DOMAIN-KEYWORD entries become rules just before
 it); inline DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR rules stay where they are; the
-built-in LAN set becomes the private IP ranges; PROCESS-NAME and other rule types the router cannot
-see are dropped (reported). The lists are the ones Surge uses: its External Resource cache.
+built-in LAN set becomes the private IP ranges; a PROCESS-NAME rule of an app named in keep.json
+"process" becomes that app's domains (the router sees no processes: for every device, at the place
+of the rule, with its policy); other PROCESS-NAME rules and rule types the router cannot see are
+dropped (reported). The lists are the ones Surge uses: its External Resource cache.
 
 Policies: a Surge select group becomes its current choice (recursively), except the groups kept as
 router groups (keep.json; the Surge choice is their default, then the members given, else the region
@@ -43,6 +46,7 @@ CHECK_URL = "http://www.gstatic.com/generate_204"
 # Router names of Surge groups and proxy -> group substitutions (keep.json); url-test / fallback
 # groups not named there get "G-<hash>".
 ROUTER_GROUPS, PROXY_AS_GROUP = {}, {}
+PROCESS_DOMAINS = {}        # app -> its domain rules (keep.json "process")
 PRIVATE = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4"]
 
 
@@ -94,6 +98,7 @@ def main(profile, groups_json, out, keep=None):
         ROUTER_GROUPS.update({g: (v[0], v[1]) for g, v in k.get("groups", {}).items()})
         PROXY_AS_GROUP.update(k.get("proxy_as_group", {}))
         extra_proxies = k.get("extra_proxies", {})
+        PROCESS_DOMAINS.update(k.get("process", {}))
     groups = {g["name"]: g for g in json.load(open(groups_json))["groups"]}
     proxies = proxy_lines(profile)
     managed = sorted(glob.glob(os.path.join(os.path.dirname(profile), ".managed", "*.conf")))
@@ -192,6 +197,12 @@ def main(profile, groups_json, out, keep=None):
             rules += [f"IP-CIDR,{c},{t}" for c in PRIVATE]; last_set = None; continue
         if typ in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR"):
             rules.append(f"{typ},{parts[1]},{rule_target(parts[2])}"); last_set = None; continue
+        app = next((a for a in PROCESS_DOMAINS if a in parts[1]), None) if typ == "PROCESS-NAME" else None
+        if app:
+            t = rule_target(parts[2])
+            rules += [f"{d},{t}" for d in PROCESS_DOMAINS[app]]; last_set = None
+            print(f"  process {app} -> {t}: {len(PROCESS_DOMAINS[app])} domain rules")
+            continue
         if typ == "RULE-SET":
             url, t = parts[1], rule_target(parts[2])
             if url in seen_urls:                    # (Shadowed by its first use: no effect.)

@@ -406,7 +406,10 @@ scripts/surge_router.py ~/Library/Application\ Support/Surge/Profiles/<配置>.c
 * **规则**：
   * 按 `[Rule]` 原顺序转换。连续的、出口相同的 RULE-SET 合成数据库里的一个规则集，它们的 DOMAIN-KEYWORD 放在前面。
   * 列表直接取自 Surge 的 External Resource 缓存，内容和 Surge 用的完全一样。
-  * PROCESS-NAME、URL-REGEX、IP-CIDR6 丢弃，并报告数量。
+  * 路由器看不到发起连接的是哪个程序，所以 PROCESS-NAME 规则要换成该程序用到的域名。做法是把程序名和它的域名规则写进 `keep.json` 的 `process`，例如
+    `{"ChatGPT.app": ["DOMAIN-SUFFIX,chatgpt.com", "DOMAIN-KEYWORD,openai"]}`。
+    转换后的规则放在原规则的位置，出口也和原规则相同。这些规则对局域网里所有设备生效，而不只是那个程序。
+  * `process` 里没列出的 PROCESS-NAME 规则，以及 URL-REGEX、IP-CIDR6 规则，都会被丢弃，并报告数量。
 * **分组**：
   * select 组变成它的当前选择（逐层展开）；`keep.json` 里列出的组保留为路由器分组，可通过控制接口切换。
   * Surge 表达不了的出站（如 VLESS + REALITY）写在 `keep.json` 的 `extra_proxies` 里，加进指定的 select 分组。
