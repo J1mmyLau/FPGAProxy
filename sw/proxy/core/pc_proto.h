@@ -109,6 +109,10 @@ struct pc_proto {
 int pc_vless_prepare(void);
 /* Statistics: VLESS Vision connections whose upstream [0] / downstream [1] went direct (raw). */
 extern uint32_t pc_vless_direct[2];
+/* Trojan: the last failure (diagnostics); counters: handshakes, chains verified, chains from the cache. */
+extern const char *pc_trojan_error;
+extern uint32_t pc_trojan_stats[3];
+extern uint32_t pc_trojan_cycles[2];  /* Last chain check, last CertificateVerify (platform cycles). */
 
 static inline void pc_sess_fini(const pc_proto_t *p, void *sess) { if (p && p->fini && sess) p->fini(sess); }
 

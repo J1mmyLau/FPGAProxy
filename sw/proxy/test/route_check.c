@@ -5,8 +5,7 @@
  *     unsigned f) { (void)f; arc4random_buf(b, n); return (ssize_t)n; }\n' > shim.h
  *   (and gen/pc_hw_regs.h as in run_unit.sh), then
  *   cc -O1 -w -include shim.h -Isw/proxy/core -Igen -o route_check sw/proxy/test/route_check.c \
- *     sw/proxy/core/{pc_crypto,pc_aes,pc_hash,pc_aead,proto_ss,proto_vmess,proto_socks,pc_registry,
- *     pc_config,pc_ruledb,pc_x25519}.c */
+ *     sw/proxy/core/*.c */
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -100,6 +100,12 @@ void *pc_calloc(size_t n, size_t size);
 #define TCP_TMR_INTERVAL            50
 #endif
 #define LWIP_TCP_PCB_HASH           1               /* Connection index (lwip-patches/0003): O(1) demux with ~2000 pcbs */
+/* TCP timer passes in slices (lwip-patches/0015): with thousands of connections one pass over the
+ * pcbs took up to ~10 ms; it now stops when the main loop's time for timers (TMR_TIME_US, main.c)
+ * is used up and goes on in the next loops (tcp_tmr_more). */
+#define TCP_TMR_SLICE               1
+int i9_tmr_over(void);
+#define TCP_TMR_OVER()              i9_tmr_over()
 #define LWIP_TCP_ZEROCOPY_REF       1               /* Ref-counted zero-copy tcp_write_ref (lwip-patches/0004) */
 
 /* Netif. */

@@ -52,8 +52,10 @@ static uint8_t rdsr(void) {
 
 static int wait_ready(uint32_t max_ms) {
     uint32_t t0 = i9_now_ms();
-    while (rdsr() & 1)
+    while (rdsr() & 1) {
+        i9_wdog_kick();                 /* (A 64-sector configuration takes seconds.) */
         if (i9_now_ms() - t0 > max_ms) return -1;
+    }
     return 0;
 }
 

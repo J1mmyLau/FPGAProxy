@@ -60,8 +60,11 @@ SECTIONS
 	} > main_ram
 }
 
-/* Heap from _end, 64 KB stack at the top of main RAM. */
-PROVIDE(_fstack = ORIGIN(main_ram) + LENGTH(main_ram) - 16);
+/* Heap from _end, 64 KB stack at the top of main RAM, under the last 256 bytes: the record of the
+ * last reset by the watchdog / a trap (router main.c), which survives the reset (the BIOS writes only
+ * the first 2 MiB: SDRAM clock phase check, memory test). */
+PROVIDE(_reset_rec = ORIGIN(main_ram) + LENGTH(main_ram) - 256);
+PROVIDE(_fstack = _reset_rec - 16);
 PROVIDE(_heap_start = _end);
 PROVIDE(_heap_end = _fstack - 0x10000);
 PROVIDE(_fdata_rom = LOADADDR(.data));

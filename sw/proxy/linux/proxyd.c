@@ -32,6 +32,7 @@
 #include <linux/netfilter_ipv4.h>
 
 #include "pc_config.h"
+#include "pc_x509.h"
 #include "pc_aead.h"
 #include "pc_proto.h"
 
@@ -260,7 +261,10 @@ static int pump_down(conn_t *c) {
         if (c->rlen && (need == 0 || c->rlen >= need)) {
             uint8_t *out = c->rbuf; size_t olen = 0;
             long used = c->proto->rx(c->sess, c->rbuf, need ? need : c->rlen, &out, &olen);
-            if (used < 0) return -1;
+            if (used < 0) {
+                if (!strcmp(c->proto->type, "trojan") && *pc_trojan_error) { logm("proxyd: trojan: %s", pc_trojan_error); pc_trojan_error = ""; }
+                return -1;
+            }
             c->r_used = (size_t)used; c->d_off = (size_t)(out - c->rbuf); c->d_len = olen;
             continue;
         }
@@ -369,6 +373,14 @@ int main(int argc, char **argv) {
     const char *err; int line;
     cfg = pc_config_load(text, &err, &line);
     if (!cfg) { logm("proxyd: %s:%d: %s", path, line, err); return 1; }
+    const char *xr = getenv("PC_EXTRA_ROOT");   /* (Tests: a root certificate, DER, trusted as well.) */
+    if (xr) {
+        static uint8_t der[8192];
+        FILE *rf = fopen(xr, "rb");
+        size_t dl = rf ? fread(der, 1, sizeof(der), rf) : 0;
+        if (rf) fclose(rf);
+        if (!dl || pc_x509_add_root(der, dl) < 0) { logm("proxyd: PC_EXTRA_ROOT %s: not a usable RSA certificate", xr); return 1; }
+    }
     for (int i = 0; i < cfg->n_outbounds; i++) {
         pc_outbound_t *ob = &cfg->outbounds[i];
         if (!check_only && resolve(ob->server, ob->port, &ob_addr[i]) < 0) logm("proxyd: cannot resolve %s", ob->server);
@@ -416,9 +428,11 @@ int main(int argc, char **argv) {
         conn_reap();
         if (dump_stats) {
             dump_stats = 0;
-            logm("proxyd: conns %lu (active %lu, rejected %lu), up %lu B, down %lu B, vless vision direct up %lu down %lu",
+            logm("proxyd: conns %lu (active %lu, rejected %lu), up %lu B, down %lu B, vless vision direct up %lu down %lu, "
+                 "trojan handshakes %lu chains %lu cached %lu",
                  n_conns, n_active, n_rejected, bytes_up, bytes_down,
-                 (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1]);
+                 (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1],
+                 (unsigned long)pc_trojan_stats[0], (unsigned long)pc_trojan_stats[1], (unsigned long)pc_trojan_stats[2]);
         }
     }
 }

@@ -60,6 +60,21 @@ void pc_sha256_init(pc_sha256_t *c);
 void pc_sha256_update(pc_sha256_t *c, const uint8_t *m, size_t len);
 void pc_sha256_final(pc_sha256_t *c, uint8_t out[32]);
 void pc_sha256(const uint8_t *m, size_t len, uint8_t out[32]);
+void pc_sha224_init(pc_sha256_t *c);          /* SHA-224: the first 28 bytes of pc_sha256_final(). */
+
+/* RSA signature verification (public key n, e as big-endian bytes; moduli up to 4096 bits): 0 when
+ * `sig` is a valid RSASSA-PKCS1-v1_5 / RSASSA-PSS (MGF1, salt length = hash length) signature of the
+ * hl-byte digest (hl: 32 SHA-256, 48 SHA-384, 64 SHA-512). */
+int pc_rsa_verify_pkcs1(const uint8_t *n, size_t nlen, const uint8_t *e, size_t elen, int hl,
+                        const uint8_t *digest, const uint8_t *sig, size_t slen);
+int pc_rsa_verify_pss(const uint8_t *n, size_t nlen, const uint8_t *e, size_t elen, int hl,
+                      const uint8_t *digest, const uint8_t *sig, size_t slen);
+/* Big numbers as 32-bit limbs, little-endian; n odd with its top limb nonzero, k <= 128.
+ * pc_bn_mod: r (k limbs) = x (xl <= 258 limbs) mod n. pc_rsa_modexp_sw: out = x^e mod n (x < n).
+ * pc_rsa_hw: platform engine for x^e mod n (NULL, or <0 returned: software). */
+void pc_bn_mod(uint32_t *r, const uint32_t *x, int xl, const uint32_t *n, int k);
+void pc_rsa_modexp_sw(const uint32_t *n, int k, const uint32_t *x, uint64_t e, uint32_t *out);
+extern int (*pc_rsa_hw)(const uint32_t *n, int k, const uint32_t *x, uint32_t e, uint32_t *out);
 /* Platform accelerator for the compression function (NULL: software): h <- h + rounds(h, block). */
 extern void (*pc_sha256_block_hw)(uint32_t h[8], const uint8_t block[64]);
 void pc_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *m, size_t len, uint8_t out[32]);

@@ -100,6 +100,31 @@ void tcp_nat_flush(void);
 void x25519_hw_init(int against_sw);   /* against_sw: also time / compare the software ladder. */
 extern int x25519_hw_us, x25519_sw_us;
 void sha256_hw_init(void);               /* SHA-256 engine: self-test against the software, then used. */
+/* RSA engine (rsa_hw.c): boot self-test against the software (full: 2048 and 4096 bits, else 1024),
+ * then the RSA verifications (pc_rsa_hw) use it. Boot measurement (0: no engine), operations run. */
+void rsa_hw_init(int full);
+extern int rsa_hw_us, rsa_sw_us, rsa_hw_bits;
+extern uint32_t rsa_hw_ops, rsa_r2_hits;   /* Operations on the engine; of them with R^2 cached. */
 extern int sha256_hw_cycles, sha256_sw_cycles;   /* Per block (boot measurement; 0: no engine). */
+
+/* main.c: watchdog. The last reset it (or a trap) made, kind 0: none since power-up. */
+/* I9_RESET_ASSERT (lwIP, arch/cc.h): cause = the file name, ra = the message (pointers into the
+ * firmware's .rodata, the same image after the reboot), tval = the line, epc = the caller.
+ * I9_RESET_HW: a reset nobody recorded (the hardware watchdog: the CPU stuck on the bus, where no
+ * interrupt is taken), up_s = the uptime then (within a second). */
+enum { I9_RESET_NONE, I9_RESET_TRAP, I9_RESET_HANG, I9_RESET_ASSERT, I9_RESET_HW };
+const char *i9_reset_str(uint32_t p);       /* A string of the record (cause/ra of an assert), or NULL. */
+const char *i9_reset_file(uint32_t p);      /* i9_reset_str without the directories (a file name). */
+void i9_log_parts(const char **p, uint32_t *n, int *gap);   /* GET /debug/console (main.c). */
+const char *i9_reset_kind(uint32_t kind);   /* "trap", "hang", "assert", "hardware". */
+typedef struct { uint32_t kind, cause, epc, tval, ra, up_s, heap_kb, conns; } i9_reset_info_t;
+extern i9_reset_info_t i9_last_reset;
+extern uint32_t i9_auto_resets;             /* Resets by the watchdog / traps since power-up. */
+extern uint32_t i9_partial_total;           /* soc_rst that reached the CPU only (main.c soc_reset). */
+uint32_t i9_uptime_s(void);
+void     i9_wdog_kick(void);                /* Long operations in the main loop (flash erase). */
+int      i9_wdog_hw(void);                  /* 1: the hardware watchdog is on as well. */
+enum { I9_RESTART = 1, I9_RESTART_TRAP, I9_RESTART_HANG, I9_RESTART_ASSERT, I9_RESTART_HWHANG };
+void     i9_restart_request(int what);      /* Control API: reset (or a fault test) shortly. */
 
 #endif

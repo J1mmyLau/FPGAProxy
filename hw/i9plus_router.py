@@ -107,7 +107,18 @@ class _CRG(LiteXModule):
         # (measured on a v6.1 module: 100 MHz + rdly=1 centres around 241 deg with a 214 deg window;
         # 50 MHz + rdly=0 centres around 134 deg with a 223 deg window).
         self.pll = pll = (S7MMCM if sdram_cal else S7PLL)(speedgrade=-1)
-        self.comb += pll.reset.eq(self.rst)
+        # SoC reset (ctrl soc_rst: a one-cycle pulse; the watchdog: a level held until sys is reset)
+        # -> a 16-cycle MMCM reset pulse from its rising edge. LiteX samples the MMCM reset with clk25
+        # (8 flip-flops, add_reset_delay): a one-cycle pulse at ~108 MHz was caught ~1 time in 4, and a
+        # level would hold the MMCM in reset for good (its clock stops sys, which never clears it). 16
+        # cycles (~150 ns) are seen 3-4 times and end before the delayed reset stops the clock (8 x 40 ns).
+        rst_prev = Signal()
+        rst_cnt  = Signal(5)
+        self.sync += [
+            rst_prev.eq(self.rst),
+            If(self.rst & ~rst_prev, rst_cnt.eq(16)).Elif(rst_cnt != 0, rst_cnt.eq(rst_cnt - 1)),
+        ]
+        self.comb += pll.reset.eq(rst_cnt != 0)
         pll.register_clkin(platform.request("clk25"), 25e6)
         # The 200 MHz first: CLKOUT0 is the one output with a fractional divider. sys and the SDRAM
         # clock need the same (integer) one: "107.69 MHz" once got a fractional sys clock next to an
@@ -223,6 +234,9 @@ class RouterSoC(SoCCore):
             common.add_status_leds(self, Cat(platform.request("carrier_led"), platform.request("eth_led")))
             common.add_keys(self, platform.request("carrier_key"))
 
+        # Hardware watchdog (the firmware enables and feeds it) -------------------------------------
+        common.add_watchdog(self, sys_clk_freq)
+
         # LED --------------------------------------------------------------------------------------
         self.leds = LedChaser(
             pads         = platform.request_all("user_led"),
@@ -265,6 +279,11 @@ def main():
                         help="Without the port swap crossbar (ethdma0 always on PHY 0 / LAN).")
     parser.add_argument("--no-status-leds", action="store_true",
                         help="Without the carrier's status LEDs (blue LED0-3 and RJ45 LEDs of the XI050B4).")
+    parser.add_argument("--no-watchdog",   action="store_true",       help="No hardware watchdog.")
+    parser.add_argument("--no-rsa",        action="store_true",       help="No RSA engine (crypto/rsa.py).")
+    parser.add_argument("--rsa-npe",       default=None, type=int,    help="RSA engine elements (default 32).")
+    parser.add_argument("--no-chacha",     action="store_true",
+                        help="No ChaCha20-Poly1305 engine (software ChaCha20; room for the RSA engine).")
     parser.add_argument("--sha256",        action="store_true",
                         help="With the SHA-256 compression engine (crypto/sha256.py; timing not met at 107.5 MHz).")
     parser.add_argument("--wan-nbufs",     default=None, type=int,
@@ -277,6 +296,14 @@ def main():
     args = parser.parse_args()
     if args.no_x25519:
         common.WITH_X25519 = False
+    if args.no_watchdog:
+        common.WITH_WATCHDOG = False
+    if args.no_rsa:
+        common.WITH_RSA = False
+    if args.rsa_npe:
+        common.RSA_NPE = args.rsa_npe
+    if args.no_chacha:
+        common.WITH_CHACHA = False
     if args.sha256:
         common.WITH_SHA256 = True
     if args.no_port_swap:

@@ -2,7 +2,7 @@
 # Inside the test container (root, NET_ADMIN): run the simulated router and test it.
 MB="${1:-1}"
 CONNS="${2:-1000}"
-ONLY="${3:-}"          # "conc" / "nat" / "perf" / "thermal" / "loss" / "chain": boot, then only those tests.
+ONLY="${3:-}"          # "conc" / "nat" / "perf" / "thermal" / "loss" / "chain" / "vless" / "trojan" / "swap" / "keys" / "wdog": boot, then only those tests.
 ulimit -n 65536        # Servers and clients of the concurrency test (thousands of sockets).
 GW=/w/build/sim-e2e-${E2E_CPU:-vexriscv}${E2E_TAG:-}/gateware
 W=/tmp/e2e; mkdir -p $W/www; cd $W
@@ -154,6 +154,56 @@ s = http.server.ThreadingHTTPServer(("0.0.0.0", 443), H)
 s.socket = ctx.wrap_socket(s.socket, server_side=True)
 s.serve_forever()
 PY
+# Trojan server certificate: chain test root (RSA-4096) <- intermediate <- leaf (RSA-2048).
+sh /w/sw/proxy/test/mkx509.sh $W/x509 > /dev/null || echo "FAIL mkx509.sh"
+TJFP=$(openssl x509 -in $W/x509/leaf.pem -outform DER | sha256sum | cut -c1-64)
+W_ ip addr add 203.0.113.36/32 dev lo
+# A Trojan server without a handshake deadline on 10.0.0.1:8447 (Python / OpenSSL): sing-box gives
+# up a TLS handshake after 15 s, while the router's RSA check of the server's signature takes
+# seconds of real time in simulation (~437x slower).
+W_ python3 - $W/x509/chain.pem $W/x509/leaf.key i9-trojan-pw > $W/tjpy.log 2>&1 <<'PY' &
+import hashlib, select, socket, ssl, sys, threading
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+want = hashlib.sha224(sys.argv[3].encode()).hexdigest().encode()
+def need(t, b, n):
+    while len(b) < n:
+        d = t.recv(65536)
+        if not d: raise EOFError
+        b += d
+    return b
+def h(c):
+    try:
+        c.settimeout(1800); t = ctx.wrap_socket(c, server_side=True)
+        b = need(t, b"", 60)
+        if b[:56] != want or b[56:58] != b"\r\n" or b[58] != 1: print("refused", b[:58], flush=True); t.close(); return
+        a = b[59]
+        if a == 1: b = need(t, b, 60 + 4 + 4); host, p = socket.inet_ntoa(b[60:64]), 64
+        elif a == 3: b = need(t, b, 61 + b[60] + 4); host, p = b[61:61 + b[60]].decode(), 61 + b[60]
+        else: t.close(); return
+        port = int.from_bytes(b[p:p + 2], "big"); rest = b[p + 4:]
+        u = socket.create_connection((host, port), timeout=1800); u.sendall(rest)
+        print("relay", host, port, flush=True)
+        while True:
+            r = [t] if t.pending() else select.select([t, u], [], [], 1800)[0]
+            if not r: break
+            if t in r:
+                d = t.recv(65536)
+                if not d: u.shutdown(socket.SHUT_WR); break
+                u.sendall(d)
+            if u in r:
+                d = u.recv(65536)
+                if not d: break
+                t.sendall(d)
+        while True:                              # (Upstream closed: drain the rest of its reply.)
+            d = u.recv(65536)
+            if not d: break
+            t.sendall(d)
+        t.close(); u.close()
+    except Exception as e: print("error", repr(e), flush=True); c.close()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("10.0.0.1", 8447)); s.listen(64)
+while True: threading.Thread(target=h, args=(s.accept()[0],), daemon=True).start()
+PY
 cat > $W/sb.json <<'JSON'
 {"log": {"level": "warn"},
  "inbounds": [
@@ -168,7 +218,9 @@ cat > $W/sb.json <<'JSON'
      "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}},
   {"type": "vless", "listen": "10.0.0.1", "listen_port": 8445, "users": [{"name": "t", "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "flow": "xtls-rprx-vision"}],
    "tls": {"enabled": true, "server_name": "www.example.test", "reality": {"enabled": true, "handshake": {"server": "10.0.0.1", "server_port": 9443},
-     "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}}],
+     "private_key": "YLSLhLgiR0Ner98BQdZ4gYWTxCSDhfGvfWHdwvaEKEo", "short_id": ["0123456789abcdef"]}}},
+  {"type": "trojan", "listen": "10.0.0.1", "listen_port": 8446, "users": [{"name": "t", "password": "i9-trojan-pw"}],
+   "tls": {"enabled": true, "certificate_path": "/tmp/e2e/x509/chain.pem", "key_path": "/tmp/e2e/x509/leaf.key"}}],
  "outbounds": [{"type": "direct"}]}
 JSON
 W_ sing-box run -c $W/sb.json > $W/sb.log 2>&1 &
@@ -351,6 +403,45 @@ keys_tests() {
     r=$($C http://10.0.0.1/hello.txt); [ "$r" = hello ] && ok "TCP DIRECT after the keys" || bad "direct after keys: '$r'"
 }
 if [ "$ONLY" = keys ]; then keys_tests; fi
+wdog_tests() {
+    # Watchdog (main.c): a trap, a stopped main loop and a failed lwIP assertion reset the SoC, which
+    # comes back (BIOS; here the firmware is still in RAM) with what happened in /version (an assertion:
+    # its message and file:line); a loop with interrupts off is left to the hardware watchdog (no
+    # record written: the boot finds the one it armed); POST /restart resets without a record.
+    # Run with E2E_CFLAGS="-DWDOG_TICK_HZ=20 -DWDOG_LIMIT_TICKS=4 -DWDOG_HW_S=1" (200 ms and 1 s
+    # limits: minutes here).
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r n t p i co
+    # (/version: "cpuOnlyResets" after "resets": soc_rst that reset the CPU only, main.c soc_reset; the
+    # simulator's --soc-rst-miss makes some. Taken out here, shown with each result.)
+    wver() { r=$(curl -s -m 600 -H "$AUTH" $API/version); co=$(echo "$r" | grep -o '"cpuOnlyResets":[0-9]*' | cut -d: -f2)
+             r=$(echo "$r" | sed 's/,"cpuOnlyResets":[0-9]*//'); }
+    wver
+    echo "$r" | grep -q '"watchdog":{"hardware":true,"resets":0}' && ok "watchdog on (timer interrupt + hardware), no resets yet" \
+        || bad "watchdog at boot: $r"
+    for t in trap hang assert hwhang restart; do
+        n=$(console | grep -ac "ROUTER READY")
+        p=/debug/$t; [ $t = restart ] && p=/restart
+        r=$(curl -s -m 600 -H "$AUTH" -X POST -o /dev/null -w '%{http_code}' $API$p); [ "$r" = 204 ] || bad "POST $p: $r"
+        for i in $(seq 1 900); do [ "$(console | grep -ac 'ROUTER READY')" -gt "$n" ] && break; sleep 2; done
+        [ "$(console | grep -ac 'ROUTER READY')" -gt "$n" ] || { bad "no reboot after POST $p"; console | tail -20; return; }
+        wver
+        case $t in
+        trap) echo "$r" | grep -q '"resets":1,"last":{"kind":"trap","mcause":"0x00000002"' \
+                && ok "trap -> reset, recorded: $(echo "$r" | grep -o '"last":{[^}]*}')" || bad "after the trap: $r";;
+        hang) echo "$r" | grep -q '"resets":2,"last":{"kind":"hang"' \
+                && ok "main loop stopped -> watchdog reset, recorded: $(echo "$r" | grep -o '"last":{[^}]*}')" || bad "after the hang: $r";;
+        assert) echo "$r" | grep -q '"resets":3,"last":{"kind":"assert","assert":"test (POST /debug/assert)","where":"main.c:[0-9]*"' \
+                && ok "lwIP assertion -> reset, recorded: $(echo "$r" | grep -o '"last":{[^}]*}')" || bad "after the assertion: $r";;
+        hwhang) echo "$r" | grep -q '"resets":4,"last":{"kind":"hardware","uptimeS":[0-9]*}' \
+                && ok "interrupts off -> hardware watchdog reset, counted: $(echo "$r" | grep -o '"last":{[^}]*}')" || bad "after the hardware watchdog: $r";;
+        restart) echo "$r" | grep -q '"resets":4}' && ok "POST /restart: back, no record, count kept" || bad "after the restart: $r";;
+        esac
+        r=$($C http://10.0.0.1/hello.txt); [ "$r" = hello ] && ok "TCP DIRECT after the reset ($t; CPU-only resets so far: ${co:-?})" \
+            || bad "direct after $t: '$r'"
+    done
+    console | grep -a "WATCHDOG\|TRAP\|watchdog:\|control:\|lwIP assert" | sed 's/^/    /'
+}
+if [ "$ONLY" = wdog ]; then wdog_tests; fi
 chain_tests() {
     # Chained outbounds: home (dialer-proxy: ss1) and home2 (through the group SEL -> ss1): the
     # router's connection to the chained proxy goes through the loopback and is relayed by ss1.
@@ -399,6 +490,44 @@ if [ "$ONLY" = vless ]; then
     echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/vl/delay $r (health check through VLESS + REALITY)" || bad "vless delay api: $r"
     sleep 3; console | grep -a "perf: .* vl\|x25519\|sha256\|vless" | tail -8
 fi
+# Trojan: TLS 1.3 to sing-box with an RSA certificate chain (RSA-PSS CertificateVerify checked
+# on the CPU, records on the AES-GCM engine). The outbounds go in at run time, pinned to the
+# fingerprint of this run's certificate: PUT /configs?save=false (flash untouched).
+trojan_tests() {
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r t
+    A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
+    A $API/configs/raw > $W/cfg-tj0.yaml
+    python3 - $W/cfg-tj0.yaml "$TJFP" > $W/cfg-tj.yaml <<'PY'
+import re, sys
+s, fp = open(sys.argv[1]).read(), sys.argv[2]
+tj, sb = "type: trojan, server: 10.0.0.1, port: 8447", "type: trojan, server: 10.0.0.1, port: 8446"
+px = (f"  - {{name: tj, {tj}, password: i9-trojan-pw, sni: trojan.test, fingerprint: {fp}, udp: false}}\n"
+      f"  - {{name: tjsk, {sb}, password: i9-trojan-pw, skip-cert-verify: true}}\n"
+      f"  - {{name: tjbad, {tj}, password: wrong, fingerprint: {fp}}}\n"
+      f"  - {{name: tjpin, {tj}, password: i9-trojan-pw, fingerprint: {'00' * 32}}}\n")
+rl = "".join(f"  - IP-CIDR,203.0.113.{36 + i}/32,{n}\n" for i, n in enumerate(["tj", "tjsk", "tjbad", "tjpin"]))
+s, a = re.subn(r"(?m)^proxies:\n", lambda m: m.group(0) + px, s, 1)
+s, b = re.subn(r"(?m)^rules:\n", lambda m: m.group(0) + rl, s, 1)
+assert a == b == 1
+sys.stdout.write(s)
+PY
+    r=$(A -X PUT --data-binary @$W/cfg-tj.yaml "$API/configs?save=false")
+    echo "$r" | grep -q '"saved":false' && ok "trojan outbounds added at run time (PUT /configs?save=false)" || { bad "trojan config: $r"; return; }
+    t=$($C -w ' %{time_total}' http://203.0.113.36/hello.txt -H "Host: 10.0.0.1" | tr -d '\n')
+    [ "${t% *}" = hello ] && ok "TCP via Trojan (TLS 1.3, RSA-2048 PSS CertificateVerify, fingerprint pin) -> Python / OpenSSL server (${t#* } s real time)" || bad "trojan: '$t'"
+    $C -o $W/blob.tj http://203.0.113.36/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.tj && ok "${MB} MB download through Trojan intact" || bad "trojan download"
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.37/upload -H "Host: 10.0.0.1")
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through Trojan (skip-cert-verify) -> sing-box (md5 verified)" || bad "trojan upload: '$r'"
+    r=$($C -k https://203.0.113.36/hello.txt); [ "$r" = hello ] && ok "HTTPS (TLS 1.3 inside) through Trojan" || bad "trojan https: '$r'"
+    for p in "38 wrong password (the server closes)" "39 wrong fingerprint"; do
+        r=$($C -m 600 http://203.0.113.${p%% *}/hello.txt -H "Host: 10.0.0.1"); [ -z "$r" ] && ok "trojan ${p#* }: refused" || bad "trojan ${p%% *}: '$r'"
+    done
+    r=$(A $API/version | grep -o '"trojan":{[^}]*}')
+    echo "$r" | grep -q '"handshakes":[4-9]' && ok "API: trojan counters $r" || bad "trojan counters: '$r'"
+    grep -a "refused\|error" $W/tjpy.log | head -3 | sed 's/^/    server: /'
+    sleep 3; console | grep -a "trojan\|perf: .* tj" | tail -6 | sed 's/^/    /'
+}
+if [ "$ONLY" = trojan ]; then trojan_tests; fi
 # Thermal protection: the die temperature (XADC; in simulation a stand-in register the firmware
 # sets through PUT /thermal) and the throttling states with their hysteresis (limit 80 C).
 thermal_tests() {
@@ -465,14 +594,21 @@ loss_tests() {
     # 8080), every second of those frames lost on the way from the router. Nothing comes after such
     # a frame (the next request waits for it), so no duplicate ACK; without the probe each waits for
     # the retransmission time-out. (Closing connections do not show it: the FIN behind the lost frame
-    # brings a SACK, and 0012's early retransmit repairs it.)
+    # brings a SACK, and 0012's early retransmit repairs it.) The server writes each response (status
+    # line, headers and body) at once: one segment. curl without TCP keepalive: its probe (after 60 s
+    # of real time, about the probe timeout's 90 ms of simulated time) is a duplicate ACK, and early
+    # retransmit (one frame in flight) repaired the loss with it whenever it came first: 4 or all 5
+    # of the losses, and with all 5 no probe went and the test failed.
     head -c 700 www/blob > www/small; head -c 65536 www/blob > www/b64k
     W_ python3 - > /dev/null 2>&1 <<'PY' &
-import http.server, os
-os.chdir("/tmp/e2e/www")
-class H(http.server.SimpleHTTPRequestHandler):
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
+    def do_GET(self):
+        with open("/tmp/e2e/www" + self.path, "rb") as f:
+            b = f.read()
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
 http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
 PY
     for i in $(seq 1 50); do W_ curl -s -o /dev/null -m 2 http://127.0.0.1:8080/small && break; sleep 0.2; done
@@ -482,14 +618,21 @@ PY
         console | grep -a "perf: 10.0.0.1 DIRECT" | tail -1 | grep -o "rto [0-9]* tlp [0-9]*"
     }
     c0=$(tlc)
+    local caps=""
+    if [ -n "${E2E_CAP:-}" ]; then
+        python3 /w/sw/proxy/test/tcpcap.py tap0 /out/cap-tail-lan.txt & caps="$!"
+        W_ python3 /w/sw/proxy/test/tcpcap.py tap1 /out/cap-tail-wan.txt & caps="$caps $!"
+        sleep 1
+    fi
     tc filter add dev tap0 ingress protocol ip prio 1 u32 match ip protocol 6 0xff match ip sport 8080 0xffff \
         match u16 0x0200 0xfe00 at 2 action gact pass random determ drop 2
     t0=$(date +%s.%N)
-    local conns=$($C -w '%{num_connects}\n' $(for i in $(seq 1 6); do echo "-o $W/small.$i http://10.0.0.1:8080/small"; done) | awk '{ s += $1 } END { print s }')
+    local conns=$($C --no-keepalive -w '%{num_connects}\n' $(for i in $(seq 1 6); do echo "-o $W/small.$i http://10.0.0.1:8080/small"; done) | awk '{ s += $1 } END { print s }')
     t1=$(date +%s.%N)
     for i in $(seq 1 6); do cmp -s www/small $W/small.$i && n=$((n + 1)); done
     d=$(tc -s filter show dev tap0 ingress | grep -o 'dropped [0-9]*' | head -1)
     tc filter del dev tap0 ingress
+    [ -n "$caps" ] && kill $caps
     c1=$(tlc)
     set -- $c0; local r0=$2 p0=$4; set -- $c1
     echo "    response frames $d; connections $conns; time-outs +$(($2 - r0)), probes +$(($4 - p0))"
@@ -532,15 +675,17 @@ if [ "$ONLY" = perf ]; then
     nat_tests
     settle
 fi
-if [ "$ONLY" != conc ] && [ "$ONLY" != nat ] && [ "$ONLY" != perf ] && [ "$ONLY" != thermal ] && [ "$ONLY" != loss ] && [ "$ONLY" != chain ] && [ "$ONLY" != vless ] && [ "$ONLY" != swap ] && [ "$ONLY" != keys ]; then
+if [ "$ONLY" != conc ] && [ "$ONLY" != nat ] && [ "$ONLY" != perf ] && [ "$ONLY" != thermal ] && [ "$ONLY" != loss ] && [ "$ONLY" != chain ] && [ "$ONLY" != vless ] && [ "$ONLY" != trojan ] && [ "$ONLY" != swap ] && [ "$ONLY" != keys ] && [ "$ONLY" != wdog ]; then
 # Clock-dependent protocols first (the simulated clock runs far slower than the servers' clocks).
 r=$($C http://203.0.113.20/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via VMess (AEAD, chacha20-poly1305) -> sing-box" || bad "vmess: '$r'"
 r=$($C http://203.0.113.21/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks 2022 (blake3-chacha20) -> ssserver" || bad "ss2022: '$r'"
 r=$($C http://203.0.113.26/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "TCP via Shadowsocks + simple-obfs http (aes-128-gcm) -> obfs server -> ssserver" || bad "ss obfs: '$r'"
 r=$(udp a.udp-vm.test 10); [ "$r" = 10 ] && ok "UDP via VMess (over its TCP stream): 10/10 echoed" || bad "udp vmess: $r/10"
 r=$(udp a.udp-ss22.test 10); [ "$r" = 10 ] && ok "UDP via Shadowsocks 2022: 10/10 echoed" || bad "udp ss2022: $r/10"
-$C -o $W/blob.vm http://203.0.113.20/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vm && ok "${MB} MB download through VMess intact" || bad "vmess download"
+# (AES first: without the ChaCha engine (--no-chacha) the chacha20 download runs in software for
+# long enough here that a VMess connection opened after it fell out of the server's time window.)
 $C -o $W/blob.vmaes http://203.0.113.25/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vmaes && ok "${MB} MB download through VMess aes-128-gcm (AES-GCM engine) intact" || bad "vmess aes download"
+$C -o $W/blob.vm http://203.0.113.20/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.vm && ok "${MB} MB download through VMess intact" || bad "vmess download"
 # (Not clock-dependent: after the VMess / SS 2022 tests, whose timestamps the slow simulated
 # clock would otherwise push out of the servers' windows.)
 $C -o $W/blob.obfs http://203.0.113.26/blob -H "Host: 10.0.0.1"
@@ -625,6 +770,7 @@ r=$(A -X PUT --data-binary @$W/cfg.yaml "$API/configs?save=false"); echo "    PU
 echo "$r" | grep -q '"generation":3.*"saved":false' && $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" | grep -q hello \
     && ok "configuration tried without saving (?save=false): installed, flash untouched" || bad "save=false: $r"
 r=$(A -o /dev/null -w '%{http_code}' -X DELETE $API/connections); [ "$r" = 204 ] && ok "API: close all connections" || bad "delete connections: $r"
+trojan_tests
 thermal_tests
 loss_tests
 fi
@@ -679,5 +825,6 @@ echo "---- connection errors"; console | grep -a "failed\|error\|unresolved\|TRA
 grep -ih "error\|failed" $W/ss.log $W/ss22.log $W/ssaes.log $W/ssobfs.log $W/obfs.log $W/sb.log $W/hold.log | head -5
 [ -f $W/gdb.log ] && { echo "---- gdb"; grep -a -A25 "signal\|SIG" $W/gdb.log | head -40; }
 cp $W/console.log /out/console.log 2>/dev/null
+cp $W/sb.log /out/sb.log 2>/dev/null
 [ $fail = 0 ] && echo "RESULT: ALL PASS" || { echo "RESULT: FAIL"; console | tail -20; }
 exit $fail

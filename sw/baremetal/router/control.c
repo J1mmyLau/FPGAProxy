@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <generated/soc.h>
 #include "lwip/tcp.h"
 #include "lwip/dns.h"
 #include "router.h"
@@ -286,22 +287,73 @@ static int handle(const char *method, char *path, const char *req, const char *b
     *ctype = "application/json";
     if (!strcmp(path, "/") ) { ob_str(o, "{\"hello\":\"i9plus router\"}"); return 200; }
     if (!strcmp(path, "/version")) {                  /* (+ the X25519 engine's boot measurement) */
-        char v[256];
+        char v[1536];
         int n = snprintf(v, sizeof(v), "{\"version\":\"i9plus-router\",\"meta\":false,"
             "\"x25519\":{\"hw\":%s,\"us\":%d,\"softwareUs\":%d},"
-            "\"sha256\":{\"hw\":%s,\"cyclesPerBlock\":%d,\"softwareCycles\":%d}",
+            "\"sha256\":{\"hw\":%s,\"cyclesPerBlock\":%d,\"softwareCycles\":%d},"
+            "\"rsa\":{\"hw\":%s,\"bits\":%d,\"us\":%d,\"softwareUs\":%d,\"operations\":%lu,\"r2Cached\":%lu}",
             pc_x25519_hw ? "true" : "false", x25519_hw_us, x25519_sw_us,
-            pc_sha256_block_hw ? "true" : "false", sha256_hw_cycles, sha256_sw_cycles);
+            pc_sha256_block_hw ? "true" : "false", sha256_hw_cycles, sha256_sw_cycles,
+            pc_rsa_hw ? "true" : "false", rsa_hw_bits, rsa_hw_us, rsa_sw_us, (unsigned long)rsa_hw_ops,
+            (unsigned long)rsa_r2_hits);
 #ifndef PC_NO_VLESS
         /* (VLESS Vision connections whose upstream / downstream went raw, since boot.) */
         n += snprintf(v + n, sizeof(v) - n, ",\"visionDirect\":{\"up\":%lu,\"down\":%lu}",
             (unsigned long)pc_vless_direct[0], (unsigned long)pc_vless_direct[1]);
 #endif
+#ifndef PC_NO_TROJAN
+        /* (Trojan TLS handshakes, certificate chains verified, chain checks answered by the cache.) */
+        n += snprintf(v + n, sizeof(v) - n, ",\"trojan\":{\"handshakes\":%lu,\"chainsVerified\":%lu,\"chainCacheHits\":%lu,"
+            "\"lastChainUs\":%lu,\"lastVerifyUs\":%lu}",
+            (unsigned long)pc_trojan_stats[0], (unsigned long)pc_trojan_stats[1], (unsigned long)pc_trojan_stats[2],
+            (unsigned long)(pc_trojan_cycles[0] / (CONFIG_CLOCK_FREQUENCY / 1000000)),
+            (unsigned long)(pc_trojan_cycles[1] / (CONFIG_CLOCK_FREQUENCY / 1000000)));
+#endif
         n += snprintf(v + n, sizeof(v) - n, ",\"ports\":{\"known\":%s,\"swapped\":%s}",
             portdet_known() ? "true" : "false", portdet_swapped() ? "true" : "false");
+        /* (Watchdog: resets it made since power-up, the last one's record: pc, cause, when.) */
+        { size_t pc_heap_free(void);
+          n += snprintf(v + n, sizeof(v) - n, ",\"uptimeS\":%lu,\"heapFreeKB\":%lu,\"watchdog\":{\"hardware\":%s,\"resets\":%lu"
+            ",\"cpuOnlyResets\":%lu",
+            (unsigned long)i9_uptime_s(), (unsigned long)(pc_heap_free() >> 10), i9_wdog_hw() ? "true" : "false",
+            (unsigned long)i9_auto_resets, (unsigned long)i9_partial_total); }
+        if (i9_last_reset.kind == I9_RESET_HW)            /* (Nothing recorded: the uptime then.) */
+            n += snprintf(v + n, sizeof(v) - n, ",\"last\":{\"kind\":\"hardware\",\"uptimeS\":%lu}",
+                (unsigned long)i9_last_reset.up_s);
+        else if (i9_last_reset.kind == I9_RESET_ASSERT) {      /* (lwIP assertion: message, file:line, caller.) */
+            const char *m = i9_reset_str(i9_last_reset.ra), *f = i9_reset_file(i9_last_reset.cause);
+            n += snprintf(v + n, sizeof(v) - n, ",\"last\":{\"kind\":\"assert\",\"assert\":\"%s\",\"where\":\"%s:%lu\","
+                "\"pc\":\"0x%08lx\",\"uptimeS\":%lu,\"heapFreeKB\":%lu,\"connections\":%lu}", m ? m : "?", f ? f : "?",
+                (unsigned long)i9_last_reset.tval, (unsigned long)i9_last_reset.epc, (unsigned long)i9_last_reset.up_s,
+                (unsigned long)i9_last_reset.heap_kb, (unsigned long)i9_last_reset.conns);
+        } else if (i9_last_reset.kind != I9_RESET_NONE)
+            n += snprintf(v + n, sizeof(v) - n, ",\"last\":{\"kind\":\"%s\",\"mcause\":\"0x%08lx\",\"pc\":\"0x%08lx\","
+                "\"mtval\":\"0x%08lx\",\"ra\":\"0x%08lx\",\"uptimeS\":%lu,\"heapFreeKB\":%lu,\"connections\":%lu}",
+                i9_reset_kind(i9_last_reset.kind), (unsigned long)i9_last_reset.cause,
+                (unsigned long)i9_last_reset.epc, (unsigned long)i9_last_reset.tval, (unsigned long)i9_last_reset.ra,
+                (unsigned long)i9_last_reset.up_s, (unsigned long)i9_last_reset.heap_kb, (unsigned long)i9_last_reset.conns);
+        n += snprintf(v + n, sizeof(v) - n, "}");
         snprintf(v + n, sizeof(v) - n, "}");
         ob_str(o, v);
         return 200;
+    }
+    if (!strcmp(path, "/debug/console") && !strcmp(method, "GET")) {
+        const char *p[3]; uint32_t n[3]; int gap;
+        i9_log_parts(p, n, &gap);
+        *ctype = "text/plain";
+        ob_put(o, p[0], n[0]);
+        if (gap) ob_str(o, "\n[... console output lost here ...]\n");
+        ob_put(o, p[1], n[1]);
+        ob_put(o, p[2], n[2]);
+        return o->oom ? 500 : 200;
+    }
+    if (!strcmp(method, "POST") && (!strcmp(path, "/restart") || !strcmp(path, "/debug/trap") ||
+                                    !strcmp(path, "/debug/hang") || !strcmp(path, "/debug/hwhang") ||
+                                    !strcmp(path, "/debug/assert"))) {
+        i9_restart_request(path[1] == 'r' ? I9_RESTART : path[7] == 't' ? I9_RESTART_TRAP :
+                           path[7] == 'h' && path[8] == 'a' ? I9_RESTART_HANG :
+                           path[7] == 'h' ? I9_RESTART_HWHANG : I9_RESTART_ASSERT);
+        return 204;
     }
     if (!strcmp(path, "/configs") && !strcmp(method, "GET")) {
         snprintf(tmp, sizeof(tmp), "{\"port\":0,\"socks-port\":0,\"redir-port\":%u,", c->redir_port);
@@ -409,7 +461,9 @@ static int handle(const char *method, char *path, const char *req, const char *b
     if (!strcmp(path, "/connections")) {
         if (!strcmp(method, "DELETE")) { proxy_close_all(); return 204; }
         uint64_t up, down;
-        ob_need(o, 400 * 2100);
+        uint32_t bytes, n = proxy_activity(&bytes);        /* (Sized by the connections open: one
+                                                            * 840 KB block took memory the relays needed.) */
+        ob_need(o, (n < 2100 ? n + 16 : 2100) * 420 + 256);
         if (o->oom) return 500;
         ob_str(o, "{\"connections\":[");
         o->n += proxy_conns_json(o->p + o->n, o->cap - o->n - 64, &up, &down);

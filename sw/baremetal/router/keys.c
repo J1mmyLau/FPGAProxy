@@ -66,13 +66,6 @@ static void group_step(int to_first) {
     note("SW1: %s -> %s", g->name, pc_target_name(gen->cfg, g->members[g->selected]));
 }
 
-static void do_reboot(void *arg) {
-    (void)arg;
-#ifdef CSR_CTRL_RESET_ADDR
-    ctrl_reset_write(1);
-#endif
-}
-
 static void short_press(int k) {
     switch (k) {
     case 0: {
@@ -94,7 +87,7 @@ static void long_press(int k) {
     case 2: portdet_force_swap(); note("SW2: ports swapped by hand (WAN on PHY %s)%s", portdet_swapped() ? "0" : "1", ""); break;
     case 3:
         note("SW3: reboot%s%s", "", "");
-        sys_timeout(200, do_reboot, NULL);          /* (The console line out first.) */
+        i9_restart_request(I9_RESTART);             /* (As POST /restart: the console line out first.) */
         break;
     default: break;
     }

@@ -121,6 +121,7 @@ struct ethdma {
     /* RX service, since the last stats line: longest time between polls (cycles), fewest buffers
      * left with the engine after a poll (all its frames taken), most frames taken in one poll. */
     uint32_t  last_poll, gap_max, free_min, burst_max;
+    uint32_t  rx_timed_out;         /* Polls ended by the time limit (RX_TIME_US). */
     uint8_t   hdr[TX_RING][HDR_SLOT] __attribute__((aligned(4)));
 };
 
@@ -220,6 +221,16 @@ static int rx_csum_ok(const uint8_t *f, uint32_t len, uint32_t hwsum) {
     return fold(s + pseudo_sum(ip, proto, l4len)) == 0xffff;
 }
 
+#ifdef I9_DBG_FRAMES
+/* (Debug builds: the first frames of the LAN engine after each boot, both ways.) */
+static int dbg_rx, dbg_tx;                         /* (Set at init: .data is not reloaded by a warm reset in simulation.) */
+static void dbg_frame(const char *dir, uint32_t a, uint32_t b, const uint8_t *f, uint32_t len) {
+    printf("dbg %s %lx %lx len %lu:", dir, (unsigned long)a, (unsigned long)b, (unsigned long)len);
+    for (uint32_t i = 0; i < len && i < 54; i++) printf("%s%02x", (i == 6 || i == 12 || i == 14 || i == 34) ? " " : "", f[i]);
+    printf("\n");
+}
+#endif
+
 /* GRO ----------------------------------------------------------------------------------------- */
 
 static void tx_reap(ethdma_t *m);
@@ -314,7 +325,8 @@ static void gro_input(struct netif *netif, ethdma_t *m, struct pbuf *p, const ui
 
 uint64_t i9_cycles(void);
 uint32_t i9_rx_last[NMACS];             /* (Profiler: samples taken while a MAC waits long for a poll.) */
-static int rx_poll(struct netif *netif, ethdma_t *m, int budget) {
+/* Up to `budget` frames; lim: stop after lim cycles from t0 (0: no limit), the rest at the next poll. */
+static int rx_poll(struct netif *netif, ethdma_t *m, int budget, uint32_t t0, uint32_t lim) {
     int n = 0;
     uint32_t now = (uint32_t)i9_cycles();
     if (m->last_poll && now - m->last_poll > m->gap_max) m->gap_max = now - m->last_poll;
@@ -322,6 +334,7 @@ static int rx_poll(struct netif *netif, ethdma_t *m, int budget) {
     i9_rx_last[m - macs] = now;
     while (n < budget) {
         if (m->staging && m->rq_tail - m->rq_head > RQ_N - 2) break;     /* (A frame: <= 2 packets.) */
+        if (lim && n && (uint32_t)i9_cycles() - t0 > lim) { m->rx_timed_out++; break; }
         uint32_t d = rd(m->rx_done);
         if (!(d & (1u << 15))) break;
         wr(m->rx_pop, 1);
@@ -329,6 +342,9 @@ static int rx_poll(struct netif *netif, ethdma_t *m, int budget) {
         uint32_t len = d & 0xfff, err = (d >> 12) & 1, hwsum = d >> 16;
         uint16_t idx = m->given[m->g_head++ & (m->nbufs - 1)];
         uint8_t *buf = m->bufs + (uint32_t)idx * BUF_SIZE;      /* Pad (2 bytes) + frame. */
+#ifdef I9_DBG_FRAMES
+        if (m == macs && dbg_rx > 0) { dbg_rx--; dbg_frame("rx", d, idx, buf + ETH_PAD_SIZE, len); }
+#endif
         if (err || len < 14 || len > 1518) { m->sw_drops++; give(m, idx); continue; }
         if (!rx_csum_ok(buf + ETH_PAD_SIZE, len, hwsum)) { m->csum_errors++; give(m, idx); continue; }
         struct pbuf *p;
@@ -388,7 +404,7 @@ int ethdma_stage(int budget, int (*ok)(struct tcp_pcb *pcb)) {
         tx_reap(m);
         int give = ok && !m->hold;
         m->staging = 1;
-        int n = rx_poll(m->netif, m, budget);
+        int n = rx_poll(m->netif, m, budget, 0, 0);
         /* A pending run goes to lwIP once it is long, or when the next frame is not coming (each
          * delivery costs a TCP input pass: polling on every gap between frames halved merging). */
         if (n) m->quiet = 0;
@@ -587,6 +603,11 @@ static err_t ethdma_output(struct netif *netif, struct pbuf *p) {
     int nseg = 0, ok = 1;
 
     tx_reap(m);
+#ifdef I9_DBG_FRAMES
+    if (m == macs && dbg_tx > 0 && p->len > ETH_PAD_SIZE) {
+        dbg_tx--; dbg_frame("tx", (uint32_t)(uintptr_t)p->payload, p->tot_len, (const uint8_t *)p->payload + ETH_PAD_SIZE, p->len - ETH_PAD_SIZE);
+    }
+#endif
     if (p->tot_len > ETH_PAD_SIZE + 14 + netif->mtu) return gso_output(m, p);
     for (q = p; q; q = q->next) {
         if (q->len == 0) continue;
@@ -631,17 +652,25 @@ static err_t ethdma_output(struct netif *netif, struct pbuf *p) {
 
 /* netif ---------------------------------------------------------------------------------------- */
 
+/* Input processed per MAC and main-loop pass: when frames are costly (e.g. a thousand connections
+ * opening or closing at once), the rest waits in the engine for the next pass rather than the
+ * whole main loop (the other MAC, timers, the proxy) waiting for it. */
+#ifndef RX_TIME_US
+#define RX_TIME_US 1000
+#endif
 int liteeth_poll(struct netif *netif, int budget) {
     ethdma_t *m = netif->state;
+    uint32_t t0 = (uint32_t)i9_cycles(), lim = RX_TIME_US * (CONFIG_CLOCK_FREQUENCY / 1000000);
     tx_reap(m);
     int n = 0;
     while (m->rq_head != m->rq_tail) {               /* Staged first (they came first). */
+        if (n && (uint32_t)i9_cycles() - t0 > lim) { m->rx_timed_out++; return n; }   /* (hold stays.) */
         struct pbuf *p = m->rq[m->rq_head++ % RQ_N];
         if (netif->input(p, netif) != ERR_OK) pbuf_free(p);
         n++;
     }
     m->hold = 0;
-    return n + rx_poll(netif, m, budget);
+    return n + rx_poll(netif, m, budget, t0, lim);
 }
 
 static err_t ethdma_init(struct netif *netif) {
@@ -656,6 +685,9 @@ static err_t ethdma_init(struct netif *netif) {
     netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
     NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_GEN_IP | NETIF_CHECKSUM_GEN_ICMP |
                                    NETIF_CHECKSUM_CHECK_IP | NETIF_CHECKSUM_CHECK_ICMP);
+#ifdef I9_DBG_FRAMES
+    if (m == macs) dbg_rx = dbg_tx = I9_DBG_FRAMES;
+#endif
     wr(m->rx_base, (uint32_t)(uintptr_t)m->bufs);
     for (int i = 0; i < (int)m->nbufs; i++) {
         m->rxb[i].pc.custom_free_function = rxbuf_free;
@@ -697,7 +729,7 @@ void ethdma_print_stats(void) {
         uint32_t drops = rd(m->rx_drops), errors = rd(m->rx_errors);
         printf("ethdma%d: rx %lu tx %lu | overflow %lu, frame errors %lu, sw drops %lu, csum err %lu | "
                "rx copies %lu, tx bounces %lu, lent %lu | gro: %lu segments merged, %lu ACKs | gso: %lu segments (tso %lu), %lu frames | staged %lu, given in crypto waits %lu, held %lu | TX ring full %lu kcycles | "
-               "RX poll gap max %lu us, engine buffers min %lu, frames per poll max %lu\n",
+               "RX poll gap max %lu us, engine buffers min %lu, frames per poll max %lu, polls cut by the time limit %lu\n",
                i, (unsigned long)m->rx_frames,
                (unsigned long)m->tx_frames, (unsigned long)(drops - errors), (unsigned long)errors,
                (unsigned long)m->sw_drops, (unsigned long)m->csum_errors,
@@ -707,7 +739,8 @@ void ethdma_print_stats(void) {
                (unsigned long)m->staged, (unsigned long)m->hooked, (unsigned long)m->held,
                (unsigned long)(m->tx_full_cycles / 1000),
                (unsigned long)(m->gap_max / (CONFIG_CLOCK_FREQUENCY / 1000000)),
-               (unsigned long)(m->free_min > m->nbufs ? m->nbufs : m->free_min), (unsigned long)m->burst_max);
+               (unsigned long)(m->free_min > m->nbufs ? m->nbufs : m->free_min), (unsigned long)m->burst_max,
+               (unsigned long)m->rx_timed_out);
         m->gap_max = 0; m->free_min = ~0u; m->burst_max = 0;
     }
 }

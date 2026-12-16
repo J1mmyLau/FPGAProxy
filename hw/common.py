@@ -116,6 +116,13 @@ WITH_X25519 = True
 # paths inside the CPU, none in the engine): the production bitstream stays without it. The firmware
 # uses it when the SoC has it (sha256_hw.c self-test), else the software compression.
 WITH_SHA256 = False
+# RSA engine (CSRs "rsa", crypto/rsa.py: Montgomery exponentiation on RSA_NPE elements of 2 DSP48s,
+# one RAMB36); off: --no-rsa.
+WITH_RSA = True
+RSA_NPE  = 32
+# ChaCha20-Poly1305 DMA engine (~5.7k LUT, ~50 DSP48): off (--no-chacha) leaves ChaCha20 to the
+# software (AES-GCM, the usual cipher, stays in hardware) and makes room for the RSA engine.
+WITH_CHACHA = True
 
 def add_crypto(soc, stats=False):
     """ChaCha20-Poly1305 AEAD engine (CSRs "aead").
@@ -125,9 +132,10 @@ def add_crypto(soc, stats=False):
     if hasattr(soc, "dma_bus"):
         from crypto.chacha20poly1305_dma import ChaCha20Poly1305DMA
         from crypto.aesgcm_dma import AESGCMDMA
-        soc.aead = ChaCha20Poly1305DMA(stats=stats)   # (stats: cycle counters, simulation.)
-        soc.dma_bus.add_master(name="aead_rd", master=soc.aead.rd_bus)
-        soc.dma_bus.add_master(name="aead_wr", master=soc.aead.wr_bus)
+        if WITH_CHACHA:
+            soc.aead = ChaCha20Poly1305DMA(stats=stats)   # (stats: cycle counters, simulation.)
+            soc.dma_bus.add_master(name="aead_rd", master=soc.aead.rd_bus)
+            soc.dma_bus.add_master(name="aead_wr", master=soc.aead.wr_bus)
         soc.add_constant("AEAD_DMA")
         soc.add_constant("AEAD_ONESHOT")     # UPDATE with control.auto: INIT + UPDATE + FINAL.
         soc.add_constant("AEAD_UNALIGNED")   # Both engines: SRC / DST at any byte address.
@@ -140,6 +148,9 @@ def add_crypto(soc, stats=False):
         if WITH_SHA256:
             from crypto.sha256 import SHA256
             soc.sha256 = SHA256()
+        if WITH_RSA:
+            from crypto.rsa import RSA
+            soc.rsa = RSA(npe=RSA_NPE)
     else:
         from crypto.chacha20poly1305 import ChaCha20Poly1305
         soc.aead = ChaCha20Poly1305(buf_size=AEAD_BUF_SIZE)
@@ -262,6 +273,15 @@ def add_eth(soc, index, phy, phy_cd, with_timing_constraints=True, fastpath=Fals
 # upstream at boot (DHCP / ARP probes on both) and swaps the PHYs' MACs behind the DMA engines.
 WITH_PORT_SWAP = True
 WITH_STATUS_LEDS = True     # Carrier LEDs (add_status_leds); --no-status-leds.
+WITH_WATCHDOG = True        # LiteX hardware watchdog (add_watchdog below); --no-watchdog.
+
+def add_watchdog(soc, sys_clk_freq):
+    """LiteX hardware watchdog ("watchdog0"): off at reset (the BIOS ignores it); the firmware
+    enables it and feeds it from its main loop. On a timeout it resets the whole SoC (CRG: MMCM
+    included), so a CPU stuck on the bus, where the firmware's own timer-interrupt watchdog cannot
+    run, still comes back (BIOS, firmware from flash) instead of hanging until a power cycle."""
+    if WITH_WATCHDOG:
+        soc.add_watchdog(name="watchdog0", reset_delay=int(sys_clk_freq // 1000))
 
 def add_port_swap(soc):
     """After add_eth(0) and add_eth(1) (both with xbar=WITH_PORT_SWAP)."""

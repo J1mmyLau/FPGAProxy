@@ -59,6 +59,13 @@ static void sha256_block(uint32_t h[8], const uint8_t *p) {
 
 void pc_sha256_init(pc_sha256_t *c) { memcpy(c->h, IV256, 32); c->len = 0; c->n = 0; }
 
+/* SHA-224: SHA-256 with its own IV, the first 28 bytes of pc_sha256_final(). */
+void pc_sha224_init(pc_sha256_t *c) {
+    static const uint32_t IV224[8] = { 0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
+                                       0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4 };
+    memcpy(c->h, IV224, 32); c->len = 0; c->n = 0;
+}
+
 void pc_sha256_update(pc_sha256_t *c, const uint8_t *m, size_t len) {
     c->len += len;
     while (len) {

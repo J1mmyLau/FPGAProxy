@@ -1,0 +1,241 @@
+diff -ruN d/src/core/tcp.c e/src/core/tcp.c
+--- d/src/core/tcp.c	2026-12-15 04:27:14
++++ e/src/core/tcp.c	2026-12-15 04:27:14
+@@ -291,9 +291,42 @@
+ /**
+  * Called periodically to dispatch TCP timers.
+  */
++#if TCP_TMR_SLICE
++/* Timer passes in slices (lwip-patches/0015): with thousands of pcbs (an SDRAM cache miss or more
++   each) a pass took milliseconds, the main loop (and the receive rings) waiting. A pass visits
++   the pcbs through a cursor (tcp_tmr_cur, moved on by TCP_UNLINK when its pcb leaves the list),
++   stops once TCP_TMR_OVER() (at least one pcb per call) and goes on from tcp_tmr_more(). The
++   cursor also replaces the restart from the list head after a callback changed the list. */
++struct tcp_pcb *tcp_tmr_cur[2];
++static u8_t tcp_fast_open, tcp_slow_open;   /* Pass under way (slow: 1 active pcbs, 2 TIME-WAIT). */
++static void tcp_fasttmr_run(int budget);
++static void tcp_slowtmr_run(int budget);
++
++/** Main loop: an unfinished timer pass goes on, within the application's time for timers. */
+ void
++tcp_tmr_more(void)
++{
++  if (tcp_fast_open) {
++    tcp_fasttmr_run(1);
++  }
++  if (tcp_slow_open && !TCP_TMR_OVER()) {
++    tcp_slowtmr_run(1);
++  }
++}
++#endif /* TCP_TMR_SLICE */
++
++void
+ tcp_tmr(void)
+ {
++#if TCP_TMR_SLICE
++  /* A pass still unfinished from the last interval: completed first. */
++  if (tcp_fast_open) {
++    tcp_fasttmr_run(0);
++  }
++  if (tcp_slow_open) {
++    tcp_slowtmr_run(0);
++  }
++#endif /* TCP_TMR_SLICE */
+   /* Call tcp_fasttmr() every 250 ms */
+   tcp_fasttmr();
+ 
+@@ -1301,6 +1334,19 @@
+ void
+ tcp_slowtmr(void)
+ {
++#if TCP_TMR_SLICE
++  ++tcp_ticks;
++  ++tcp_timer_ctr;
++  tcp_slow_open = 1;
++  tcp_tmr_cur[1] = tcp_active_pcbs;
++  tcp_slowtmr_run(1);
++}
++
++static void
++tcp_slowtmr_run(int budget)
++{
++  u32_t done = 0;
++#endif /* TCP_TMR_SLICE */
+   struct tcp_pcb *pcb, *prev;
+   tcpwnd_size_t eff_wnd;
+   u8_t pcb_remove;      /* flag if a PCB should be removed */
+@@ -1309,21 +1355,36 @@
+ 
+   err = ERR_OK;
+ 
++#if TCP_TMR_SLICE
++  if (tcp_slow_open == 2) {
++    goto tcp_slowtmr_tw;
++  }
++#else
+   ++tcp_ticks;
+   ++tcp_timer_ctr;
++#endif /* TCP_TMR_SLICE */
+ 
+ tcp_slowtmr_start:
+   /* Steps through all of the active PCBs. */
+   prev = NULL;
++#if TCP_TMR_SLICE
++  while ((pcb = tcp_tmr_cur[1]) != NULL) {
++    if (budget && done++ != 0 && TCP_TMR_OVER()) {
++      return;
++    }
++    tcp_tmr_cur[1] = pcb->next;
++#else
+   pcb = tcp_active_pcbs;
+   if (pcb == NULL) {
+     LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: no active pcbs\n"));
+   }
+   while (pcb != NULL) {
++#endif /* TCP_TMR_SLICE */
+     LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: processing active pcb\n"));
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != CLOSED", pcb->state != CLOSED);
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != LISTEN", pcb->state != LISTEN);
+     LWIP_ASSERT("tcp_slowtmr: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
++#if !TCP_TMR_SLICE
+     if (pcb->last_timer == tcp_timer_ctr) {
+       /* skip this pcb, we have already processed it */
+       prev = pcb;
+@@ -1331,6 +1392,7 @@
+       continue;
+     }
+     pcb->last_timer = tcp_timer_ctr;
++#endif /* !TCP_TMR_SLICE */
+ 
+     pcb_remove = 0;
+     pcb_reset = 0;
+@@ -1542,8 +1604,19 @@
+ 
+   /* Steps through all of the TIME-WAIT PCBs. */
+   prev = NULL;
++#if TCP_TMR_SLICE
++  tcp_slow_open = 2;
++  tcp_tmr_cur[1] = tcp_tw_pcbs;
++tcp_slowtmr_tw:
++  while ((pcb = tcp_tmr_cur[1]) != NULL) {
++    if (budget && done++ != 0 && TCP_TMR_OVER()) {
++      return;
++    }
++    tcp_tmr_cur[1] = pcb->next;
++#else
+   pcb = tcp_tw_pcbs;
+   while (pcb != NULL) {
++#endif /* TCP_TMR_SLICE */
+     LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+     pcb_remove = 0;
+ 
+@@ -1566,6 +1639,10 @@
+       pcb = pcb->next;
+     }
+   }
++#if TCP_TMR_SLICE
++  tcp_slow_open = 0;
++#endif /* TCP_TMR_SLICE */
++  LWIP_UNUSED_ARG(prev);
+ }
+ 
+ /**
+@@ -1577,8 +1654,30 @@
+ void
+ tcp_fasttmr(void)
+ {
++#if TCP_TMR_SLICE
++  ++tcp_timer_ctr;
++  tcp_fast_open = 1;
++  tcp_tmr_cur[0] = tcp_active_pcbs;
++  tcp_fasttmr_run(1);
++}
++
++static void
++tcp_fasttmr_run(int budget)
++{
+   struct tcp_pcb *pcb;
++  u32_t done = 0;
+ 
++tcp_fasttmr_start:
++  while ((pcb = tcp_tmr_cur[0]) != NULL) {
++    if (budget && done++ != 0 && TCP_TMR_OVER()) {
++      return;
++    }
++    tcp_tmr_cur[0] = pcb->next;
++    if (1) {
++      struct tcp_pcb *next;
++#else
++  struct tcp_pcb *pcb;
++
+   ++tcp_timer_ctr;
+ 
+ tcp_fasttmr_start:
+@@ -1588,6 +1687,7 @@
+     if (pcb->last_timer != tcp_timer_ctr) {
+       struct tcp_pcb *next;
+       pcb->last_timer = tcp_timer_ctr;
++#endif /* TCP_TMR_SLICE */
+       /* send delayed ACKs */
+       if (pcb->flags & TF_ACK_DELAY) {
+         LWIP_DEBUGF(TCP_DEBUG, ("tcp_fasttmr: delayed ACK\n"));
+@@ -1625,6 +1725,9 @@
+       pcb = pcb->next;
+     }
+   }
++#if TCP_TMR_SLICE
++  tcp_fast_open = 0;
++#endif /* TCP_TMR_SLICE */
+ }
+ 
+ /** Call tcp_output for all active pcbs that have TF_NAGLEMEMERR set */
+diff -ruN d/src/include/lwip/priv/tcp_priv.h e/src/include/lwip/priv/tcp_priv.h
+--- d/src/include/lwip/priv/tcp_priv.h	2026-12-15 04:33:07
++++ e/src/include/lwip/priv/tcp_priv.h	2026-12-15 06:12:53
+@@ -362,9 +362,27 @@
+ /* (lwip-patches/0014) Each pcb keeps the link that points to it (pprev: the list head or the
+    previous pcb's next): TCP_RMV unlinks it in O(1). It walked the list for the pcb before: with
+    ~2000 active connections, one SDRAM cache miss per pcb made each close cost ~0.4 ms. */
++#if TCP_TMR_SLICE
++/* The pcbs the fast and the slow timer pass visit next (lwip-patches/0015): a pcb unlinked while
++   a pass waits on it moves its pass on to the next one (listen pcbs, cast, never are). */
++extern struct tcp_pcb *tcp_tmr_cur[2];
++#define TCP_TMR_UNLINKED(npcb)                     \
++  do {                                             \
++    if (tcp_tmr_cur[0] == (struct tcp_pcb *)(npcb)) { \
++      tcp_tmr_cur[0] = (struct tcp_pcb *)(npcb)->next; \
++    }                                              \
++    if (tcp_tmr_cur[1] == (struct tcp_pcb *)(npcb)) { \
++      tcp_tmr_cur[1] = (struct tcp_pcb *)(npcb)->next; \
++    }                                              \
++  } while (0)
++#else
++#define TCP_TMR_UNLINKED(npcb)
++#endif
++
+ #define TCP_UNLINK(npcb)                           \
+   do {                                             \
+     if ((npcb)->pprev != NULL) {                   \
++      TCP_TMR_UNLINKED(npcb);                      \
+       *(npcb)->pprev = (npcb)->next;               \
+       if ((npcb)->next != NULL) {                  \
+         (npcb)->next->pprev = (npcb)->pprev;       \
+diff -ruN d/src/include/lwip/tcp.h e/src/include/lwip/tcp.h
+--- d/src/include/lwip/tcp.h	2026-12-15 04:27:14
++++ e/src/include/lwip/tcp.h	2026-12-15 04:27:14
+@@ -220,6 +220,15 @@
+ /**
+  * members common to struct tcp_pcb and struct tcp_listen_pcb
+  */
++/* (lwip-patches/0015) TCP timer passes in slices: a pass over the pcbs stops when TCP_TMR_OVER()
++   (application: its time for timers used up) and goes on from tcp_tmr_more() in the main loop. */
++#ifndef TCP_TMR_SLICE
++#define TCP_TMR_SLICE 0
++#endif
++#if TCP_TMR_SLICE
++void tcp_tmr_more(void);
++#endif
++
+ #define TCP_PCB_COMMON(type) \
+   type *next; /* for the linked list */ \
+   type **pprev; /* the link pointing to this pcb (list head or previous pcb's next): O(1) removal */ \

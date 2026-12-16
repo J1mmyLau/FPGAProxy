@@ -17,10 +17,11 @@ ping 和其他 IP 协议（GRE/ESP 等）走 NAT——LAN 的 IPv4 流量全部�
 | 8 MB 内存 | TCP 连接与 UDP 流共用约 7 MB 堆，按剩余内存动态接纳（仿真实测 2000 条并发代理连接） | **仿真实测 OOM**（内核 3.1 MB + rootfs 2.8 MB 常驻） |
 | 状态 | **真板日常使用**（比特流和固件在 SPI Flash 里，上电约 8 s 可用）+ 仿真端到端（真实 ssserver / sing-box） | 需要外接内存（扩展口接 SDRAM/HyperRAM）才能用 |
 
-> 裸机版是作者家里每天在用的路由器：LAN 接电脑，WAN 接家用路由器，代理走机场节点（ss + simple-obfs）和自建 VPS
-> （SS 2022），规则由 Surge 配置生成（与 Surge 的判定逐条核对，见「从 Surge 配置生成」）。
+> 裸机版是作者家里每天在用的路由器：WAN 接光猫，LAN 接家用路由器（或直接接电脑），代理走机场节点（ss + simple-obfs）、
+> 自建 VPS（SS 2022）和 Trojan 节点，规则由 Surge 配置生成（与 Surge 的判定逐条核对，见「从 Surge 配置生成」）。
 > 局域网实测（50 MiB，107.5 MHz）：Shadowsocks 下载 256–296、上传 328–353 Mbit/s，直连 NAT 544–670 Mbit/s；
-> 真实代理流量的瓶颈是机场线路（70–160 Mbit/s），不在板子上。
+> 真实代理流量的瓶颈是机场线路（70–160 Mbit/s），不在板子上。当前 Flash 版（110 MHz，RSA 引擎 + 硬件看门狗）：
+> Trojan 单连接 217–230 Mbit/s（CPU 到顶），软复位 6–7 s 恢复。
 
 ## 硬件：SoC
 
@@ -66,6 +67,8 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
   末尾字节掩码；"一次性"模式一条命令完成 INIT + 加/解密 + 求标签）。两者都对照 RFC 8439 测试向量和
   随机长度/分段/随机总线延迟逐字节验证。ChaCha 密钥流双缓冲（锁存当前块后立刻算下一块）；Poly1305 的进位
   从 7 拍串行链改成两轮并行进位，每 16 字节块 11 周期；加法器标 `use_dsp`，由 Vivado 放进 DSP。
+  `--no-chacha` 去掉 DMA 版 ChaCha 引擎（约 5.7k LUT、50 个 DSP），固件自动改用软件 ChaCha；
+  只用 AES-GCM 的配置（aes-128-gcm、2022-blake3-aes-128-gcm 等）不受影响。
 * **AES-GCM 引擎**（`hw/crypto/aesgcm.py`、`aesgcm_dma.py`）：与 ChaCha20-Poly1305 引擎同样的命令模型和
   DMA 前端（INIT / AAD / UPDATE / FINAL，一次性模式）。AES 迭代实现，每周期一轮，轮密钥边算边用
   （AES-128 11 周期/块，AES-256 15 周期/块）；GHASH 每周期处理 8 位（16 周期/块），与下一块的读入重叠。
@@ -93,6 +96,18 @@ VexiiRiscv 的一致性 DMA 口上，不需要刷缓存。
   增量、综合选项）最好 WNS −0.063 ns，最差路径都在 CPU 内。所以**生产比特流不带**。
   固件开机检测到它就做自检并改走硬件（`/version` 的 `sha256` 字段），否则用软件。
   仿真里 VLESS 1 MB 下载 / 上传（含握手）的总周期少 5.4% / 11.8%。
+* **RSA 模幂引擎**（`hw/crypto/rsa.py`，`--rsa-npe` 设处理单元数，默认 32；`--no-rsa` 去掉）：给 Trojan 的证书链和
+  CertificateVerify 验签（公钥运算，指数不超过 32 位，模数最长 4096 位）。
+  * Montgomery CIOS 乘法跑在 P 个处理单元的脉动阵列上，每个单元 2 个 DSP（a·b_j + t_j、m·ñ_j），17 位肢。
+    模数按 Orup 缩放成 Ñ = n'·N ≡ −1 (mod 2^17)，商位 m 就是部分和的低 17 位，不需要额外的乘法。
+  * 8 个 256×17 的操作数槽放在一块 RAMB36；指数运算（从高位起平方-乘）由状态机完成，CPU 只发 4 条命令。
+  * 一次乘法 (s/P)·max(s+1, 8P+3) 周期（s 为肢数，2048 位 s=128，4096 位 s=256）。P·8 ≥ s 以后不再随 P 变快：
+    2048 位用 16 个单元和 64 个单元都是约 1040 周期；P=32 正好让 4096 位跑满（约 2060 周期）。
+    再快只能缩短单元的流水（8 拍），所以没有往上加单元。`hw/crypto/test_rsa.py` 对照 Python 模型和 `pow()`。
+  * 固件 `rsa_hw.c`：R² mod n 也由引擎算（2R mod n 在 Montgomery 域里取 17s 次幂，得 2^(17s)·R = R²），按模数缓存 4 条；
+    最后由软件再约减一次。开机用随机 2048/4096 位模数和软件对拍自检，通过后公钥运算才改走引擎；
+    `/version` 的 `rsa` 字段有自检耗时（引擎 / 软件）、运算次数和 R² 缓存命中。等引擎期间照常暂存收到的帧。
+    仿真里 1024 位公钥运算 465 µs，软件 6708 µs（含 R² 和软件约减，模数越长差距越大）。
 * **网口交叉开关**（`hw/ethdma.py` `PortSwap`，CSR `ethswap`）：两个 PHY 的 MAC 核（sys 时钟一侧）与
   两套 DMA 之间的 2×2 开关。ethdma0 永远是 LAN、ethdma1 永远是 WAN（两者的缓冲数、FIFO 大小和 NAT 快路径的方向都不同），
   开关决定哪个 PHY 接在哪套 DMA 后面，所以网线怎么插都是满性能。由固件设置（见固件一节的「网口角色」），
@@ -127,10 +142,13 @@ Vivado 2022.2 实现结果（xc7a50tfgg484-1，时序满足）：
 | 107.5 MHz + 网口交叉开关（place 策略 `Explore`） | 27020 (82.9%) | 22620 | 74/75 | 75 | +0.088 ns |
 | **上一行 + 状态灯 + 按键**（`AltSpreadLogic_low` + 布线后优化，采用） | 27454 (84.2%) | 22672 | 74/75 | 75 | +0.004 ns |
 | 上一行 + SHA-256 引擎（8 种策略最好） | — | — | 74/75 | 75 | −0.257 ns |
+| 状态灯版 + RSA 引擎（32 单元）、去掉 ChaCha 引擎（`--no-chacha`，`AltSpreadLogic_high`） | 24172 (74.2%) | 24565 | 73.5/75 | 88 | +0.080 ns |
+| **上一行 + 硬件看门狗 + CRG 复位展宽，110 MHz**（`Explore`，**当前 Flash 版**） | 24265 (74.4%) | 24716 | 73.5/75 | 88 | +0.040 ns |
 
 AES 引擎的 S 盒地址来自寄存器，Vivado 把其中一部分放进了 BRAM（+5 块）。最差路径一直在 VexiiRiscv 内部：
 late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的地址，共 14–16 级，约 2/3 是布线；与各加速器无关。
-110 MHz 试了 8 种布局策略都不收敛（最好 −0.18 ns），107.5 MHz 只有一种收敛。
+带 ChaCha 引擎时 110 MHz 试了 8 种布局策略都不收敛（最好 −0.18 ns），107.5 MHz 只有一种收敛。去掉 ChaCha 引擎
+（`--no-chacha`）后 110 MHz 能收敛：10 种布局里 3 种，`Explore` 最好（WNS +0.040 / WHS +0.020 ns）。
 
 > **LiteX MMCM 的坑**：求解器只要求每个输出频率误差在 1% 以内，sys 时钟和 SDRAM 时钟可能落到不同的分频上。
 > 例如请求 107.69 MHz 时，得到 sys 107.30、SDRAM 108.52 MHz，比特流起不来。`hw/i9plus_router.py` 的 `_CRG`
@@ -178,6 +196,7 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
     | `ss` | 2022-blake3-aes-128-gcm / aes-256-gcm / chacha20-poly1305（单用户） | ✓ | ✓ |
     | `vmess` | AEAD 头（alterId 0）；cipher auto / aes-128-gcm / chacha20-poly1305 / none / zero | ✓ | ✓（走 TCP 流） |
     | `vless` | REALITY（TLS 1.3，`flow` 为空或 `xtls-rprx-vision`）：握手的 X25519 在引擎上，记录层 AES-128/256-GCM、ChaCha20-Poly1305 走 AEAD 引擎；Vision 内层是 TLS 1.3 时握手后直接转发 | ✓ | — |
+    | `trojan` | TLS 1.3（X25519；AES-128/256-GCM、ChaCha20-Poly1305 走 AEAD 引擎）；服务端 RSA 证书按内置根证书校验证书链 + 域名 + 有效期，或 `fingerprint` 钉证书、`skip-cert-verify` | ✓ | — |
     | `socks5` | 可选用户名密码 | ✓ | — |
     | `http` | CONNECT，可选 Basic 认证 | ✓ | — |
 
@@ -199,7 +218,22 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
         这些字节本来就是 TLS 密文；固件里这条连接改走直通路径，完全不经 AEAD。
       * 内层不是 TLS 1.3（明文、TLS 1.2）时，填充几个包后用命令 1 结束，之后按普通 VLESS 走。
       * 统计行 `vless vision: N connections went direct (raw) upstream, M downstream`。
-    * 不支持：UDP、证书链校验（所以没有普通 TLS 的 Trojan / vmess+tls）。
+    * 不支持：UDP。
+  * **Trojan**（`proto_trojan.c`，TLS 1.3 部分与 VLESS 共用 `pc_tls13.h`）：
+    * 首个应用数据是 hex(SHA-224(密码)) CRLF、命令 1、目标地址、CRLF，之后就是净荷；服务端没有应答头。
+    * ClientHello：X25519 密钥交换，签名算法 rsa_pss_rsae_sha256/384/512 与 rsa_pkcs1；`sni` 默认是服务器域名（IP 地址时不发），
+      `alpn` 默认不发（和 Surge、sing-box 一致：与网站共用 443 的服务端见到 h2 / http/1.1 会把连接交给网站）。
+    * 证书（`pc_x509.c`，`pc_rsa.c`：Montgomery 模幂，最长 4096 位）：
+      * 默认按服务端发来的顺序逐张验签，直到某张就是、或由内置根证书签发；每张都查有效期，CA 要有 basicConstraints CA，
+        叶子证书按 subjectAltName（DNS、单层通配符、IPv4）比对服务器名。需要先对时。
+      * 内置根证书（`pc_roots.c`，由 `scripts/mkroots.py` 从 macOS 系统根证书生成）：ISRG Root X1、GlobalSign R3、USERTrust RSA、
+        DigiCert Global Root CA / G2、GTS Root R1，全是 RSA。
+      * 验过的链按 SHA-256(服务器名, 证书链) 缓存 8 条，到最早过期的那张为止；同一服务器之后的连接只验 CertificateVerify。
+      * `fingerprint: <叶子证书 DER 的 SHA-256>` 只比对指纹（不查名字和有效期，不用等对时）；`skip-cert-verify: true` 完全不查。
+      * CertificateVerify 用叶子证书的 RSA 公钥按 RSA-PSS 验证。
+      * 公钥运算有 RSA 引擎时走引擎（见硬件一节），否则用软件 Montgomery 模幂。
+    * 统计：`/version` 的 `trojan`（握手数、验证过的链、缓存命中）；握手失败的原因打在串口（`proxy: trojan: ...`）。
+    * 不支持：ECDSA 证书、UDP、ws/grpc 传输、HelloRetryRequest（服务端不接受 X25519 时）。
   * 密码学：ChaCha20-Poly1305、AES-GCM（软件 / FPGA 引擎，自动选择）、X25519（软件 / FPGA 引擎）、SHA-1/256/384/512、HMAC/HKDF、TLS 1.3 密钥派生、BLAKE3、
     SHAKE128、XChaCha20（HChaCha20）、MD5、CRC32、FNV-1a，全部对照公开向量或 Python 参考实现测试。
   * mihomo 风格 YAML 子集配置、规则（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / MATCH →
@@ -272,6 +306,11 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
   另一侧发送队列能接收时才在一个共享暂存区里解码并复制过去，然后才 `tcp_recved()` 开窗——慢的一侧
   通过 TCP 窗口限住快的一侧。lwIP 堆或段池紧张时暂停（撤销本次编解码，稍后重试），不会断开连接；
   网卡接收缓冲区紧张时把滞留的数据从 DMA 缓冲区挪到堆上。主循环每次只处理有事件的连接。
+  上千条连接同时建立或关闭时主循环也不会长时间卡住：lwIP 补丁让 pcb 摘除变成 O(1)（0014）、TCP 定时器分片（0015），
+  收包、定时器和代理每轮各有时间预算，做不完的留到下一轮。仿真 1000 条并发（改前只应答 920 条，改后全部应答）：
+  LAN/WAN 收包每步最长从 23/13 ms 降到不到 2 ms，定时器从 10 ms 降到约 2.5 ms，代理一轮各段（泵送、扫描、回收）合计不超过
+  约 5.5 ms；RX 轮询间隔最长从 88 ms 降到 9 ms，那 9 ms 是开机健康检查里同步算的 X25519，等待期间照常暂存收到的帧。
+  控制台统计行 `main loop, longest step` 和 `proxy pass, longest part` 给出每步、每段的最长耗时。
 
 配置（`sw/baremetal/router/config.yaml`，编译进固件；也可以写到 SPI Flash 0xF00000，首行 `#i9cfg`）：
 
@@ -334,7 +373,27 @@ rules:
    curl -H "$H" http://192.168.10.1:9090/thermal                         # 温度、VCCINT、节流状态
    curl -H "$H" http://192.168.10.1:9090/connections                     # 当前连接
    curl -H "$H" -X DELETE http://192.168.10.1:9090/connections           # 断开全部（让新规则作用于所有连接）
+   curl -H "$H" http://192.168.10.1:9090/version                         # 运行时长、空闲堆、看门狗记录、各引擎自检
+   curl -H "$H" -X POST http://192.168.10.1:9090/restart                 # 重启（BIOS 重新从 Flash 载入固件）
+   curl -H "$H" http://192.168.10.1:9090/debug/console                   # 控制台输出（带时间戳：开机 32 KB + 最近 192 KB）
    ```
+
+   **看门狗**：固件出异常（TRAP）立即复位；主循环 8 秒没有走（死锁、等一个不结束的引擎）由定时器中断
+   复位；比特流里还有 LiteX 硬件看门狗（主循环在走时由定时器中断喂，20 秒），CPU 卡在总线上、连中断都
+   进不去时也能复位（`--no-watchdog` 去掉）。复位经 CRG 重启整个 SoC，BIOS 重新校准 SDRAM、从 Flash 载入固件，
+   约 6 秒恢复，不用拔电。出事的位置（mcause、PC、mtval、ra、运行时长、空闲堆、连接数）记在主内存最后
+   256 字节（BIOS 只写前 2 MiB，复位后还在），下次开机打在控制台，`/version` 的 `watchdog` 字段里有
+   `resets`（上电以来的自动复位次数）和 `last`。`POST /debug/trap`、`/debug/hang`、`/debug/hwhang`（关中断）、
+   `/debug/assert`（lwIP 断言）故意制造一次故障，用来在板上验证这条路径。
+
+   **软复位的坑**：LiteX 把 `ctrl` 的 `soc_rst` 直接接到 CPU 的复位上，SoC 其余部分要等 MMCM 复位才复位。LiteX 用
+   25 MHz 板载时钟采样 MMCM 的复位输入，1 个周期的 `soc_rst` 只有约 1/4 被采到；其余时候只有 CPU 重启，DMA 引擎还拿着
+   复位前给它的 RX 缓冲，而固件按自己交出缓冲的顺序认帧，于是每帧都读错缓冲（全 0），ARP / DHCP 都不应答，要等每个
+   缓冲环转完一圈（LAN 128、WAN 512 帧）、端口角色等满 60 s 才恢复；BIOS 做内存测试时 DMA 写进来还会让它停在 BIOS 里。
+   修法两层：`_CRG` 把 `soc_rst` 的上升沿展宽成 16 个周期的 MMCM 复位（每次都能采到；看门狗的复位电平也不会再把
+   MMCM 永远按在复位里）；固件（`main.c` `soc_reset`）复位前先把两片 PHY 按在复位里（不再有帧）、在 `ctrl_scratch`
+   里留标记、刷缓存，开机第一件事查标记，还在就说明只复位了 CPU，再复位一次（旧比特流上也能用，`/version` 的
+   `watchdog.cpuOnlyResets` 计数）。仿真 `sim_router.py --soc-rst-miss N` 模拟 MMCM 漏采。
 
 ### VLESS + REALITY 服务端
 
@@ -416,6 +475,7 @@ scripts/surge_router.py ~/Library/Application\ Support/Surge/Profiles/<配置>.c
   * url-test / fallback 组保留原类型，成员只留路由器有的节点。
   * 订阅里每个地区挑几个 1x 节点，组成地区 url-test 组。
   * 带 `underlying-proxy` 的代理变成代理链。
+  * 代理支持 ss 和 trojan（`sni`、`skip-cert-verify`、`server-cert-fingerprint-sha256`；名字里的空格换成 `-`）。
 * **核对**：`scripts/surge_compare.py` 从每个列表抽出域名、后缀和关键字，加上常用网站，先解析出地址，再分别用
   `surge-cli rule match` 和与固件同一份代码的 `sw/proxy/test/route_check.c` 判定，比较两边的出口。
   作者的配置 512 个名字中 509 个相同，剩下 3 个是两边 DNS 拿到的 CDN 地址不同。
@@ -511,8 +571,23 @@ SS 路径上 `memcpy` 原来占 CPU 采样的约 11%，现在不再出现；剩�
 * 机场节点（Cloudflare 25 MB）：TW 150、HK 124、JP 121、SG 86、US 69 Mbit/s。真实代理流量的瓶颈在线路上，
   本地 ss 下载时 CPU 约 40% 空闲。
 * 剖析：TSO 让每字节 CPU 开销从约 3.9 降到 2.7 周期；WAN 1024 缓冲让 RX 复制（memcpy）从 20% 降到约 1%。
-* 频率：110 MHz 时序不收敛（见上）；107.5 MHz 的 SDRAM 用 CL=3、MMCM 开机动态相位校准；
+* 频率：带 ChaCha 引擎时 110 MHz 时序不收敛（见上）；107.5 MHz 的 SDRAM 用 CL=3、MMCM 开机动态相位校准；
   100 MHz 版 WNS 余量最大，作为保底。
+
+### 真板实测（110 MHz，当前 Flash 版：RSA 引擎 + 硬件看门狗，无 ChaCha 引擎）
+
+| 路径（Mac 有线接 LAN，下载 Ubuntu ISO，各 20 s） | 下载（Mbit/s） |
+|---|---|
+| Trojan（TLS 1.3，AES-256-GCM 引擎），单连接 | 217–230（4 次） |
+| Trojan，3 路并行 | 合计 225 |
+| 直连 NAT（硬件快路径，另一个镜像站） | 293–346 |
+
+* Trojan 多开连接不再变快：受 CPU 限制。满速时约 44% 的 CPU 在加密路径上（其中 28% 是把收到的帧交给 AES-GCM 引擎，
+  8% 是发送），其余是收包、lwIP 和 LAN 侧 GSO，合计约 4 周期 / 字节。
+* RSA 引擎：2048 位公钥运算 467 µs（软件 23.9 ms）；Trojan 首次握手验整条证书链 7.0 ms，主循环最长一步 12.8 ms，
+  之后的握手命中链缓存，最长一步 5.8 ms。X25519 引擎 2.5 ms。
+* 复位：`POST /restart`、`/debug/trap`、`/debug/assert` 各 4 次，12 次全部 6–7 s 恢复；`/debug/hwhang`（关中断死循环）
+  由硬件看门狗 26 s 恢复（20 s 超时 + 开机）。
 
 ## 目录
 
@@ -527,16 +602,17 @@ hw/ethdma.py                 以太网 MAC + DMA + 校验和卸载（test_ethdma
 hw/dmacopy.py                DMA 拷贝引擎（test_dmacopy.py）
 hw/natfast.py                NAT 快路径：硬件 TCP 流表 + 改写转发（test_natfast.py）
 hw/crypto/                   ChaCha20-Poly1305 引擎（缓冲版 / DMA 版）、AES-GCM 引擎、X25519 引擎（x25519.py）、
-                             SHA-256 引擎（sha256.py，可选）、
+                             SHA-256 引擎（sha256.py，可选）、RSA 模幂引擎（rsa.py）、
                              任意对齐 / 分散聚集 DMA 前端（realign.py）+ Python 参考实现 + 测试
 sim/sim_router.py            Verilator 仿真 SoC（同 CPU/同内存映射；两个 MAC 背靠背或接 TAP）
 sw/proxy/core/               proxy-core：加密、AEAD 后端、协议插件、配置/规则/嗅探
 sw/proxy/linux/proxyd.c      Linux 版透明代理（epoll + nftables 重定向）
 sw/proxy/test/               主机单元测试（run_unit.sh）、x86 端到端（proxyd / udp_check ↔ ssserver、sing-box）、仿真端到端
 sw/baremetal/router/         裸机代理路由固件（lwIP + 驱动 + DHCP/DNS + TCP/UDP 代理 + TCP/ICMP NAT + SNTP
-                             + 健康检查 probe.c + 温控 thermal.c + 网口角色 portdet.c + X25519 / SHA-256 驱动）
+                             + 健康检查 probe.c + 温控 thermal.c + 网口角色 portdet.c + X25519 / SHA-256 / RSA 驱动）
 sw/baremetal/bench/          基准固件
-sw/baremetal/lwip-patches/   lwIP 补丁（透明拦截、索引、零拷贝、窗口、SACK 恢复、乱序队列、尾部丢包探测）
+sw/baremetal/lwip-patches/   lwIP 补丁（透明拦截、索引、零拷贝、窗口、SACK 恢复、乱序队列、尾部丢包探测、
+                             pcb 链表 O(1) 摘除、TCP 定时器分片）
 sw/buildroot/                Linux 版：Buildroot 外部树（内核配置、OpenSBI 补丁、路由脚本）
 sw/bootimg/, sw/dts/         Linux 版：linux.bin 加载器、设备树生成
 docs/WHITEPAPER.md           设计白皮书
@@ -571,16 +647,18 @@ vivado -mode batch -source scripts/vivado_postroute.tcl \
     -tclargs build/hw-1075/explore/route.dcp build/hw-1075/postroute   # 差十几 ps 时：布线后再优化两轮
 
 # 验证
-env/run.sh bash sw/proxy/test/run_unit.sh                                     # proxy-core 单元测试（ASan/UBSan；含 Vision 白盒测试）
+env/run.sh bash sw/proxy/test/run_unit.sh                                     # proxy-core 单元测试（ASan/UBSan；含 Vision 白盒测试、RSA / X.509 对 OpenSSL）
 docker run --rm --cap-add NET_ADMIN -v $PWD:/w:ro fpga-linux-test \
     bash /w/sw/proxy/test/e2e_linux.sh                                        # 全部协议 TCP+UDP 对真实服务端（含 Vision + 内层 HTTPS）
 cd hw && ../env/run.sh python3 crypto/test_chacha20poly1305_dma.py && cd ..   # 引擎 RTL 仿真
 cd hw && ../env/run.sh python3 crypto/test_aesgcm_dma.py && cd ..
 cd hw && ../env/run.sh python3 crypto/test_sha256.py && cd ..
+cd hw && ../env/run.sh python3 crypto/test_rsa.py && cd ..                    # RSA 引擎（--quick：只测 4 个单元）
 make bench BENCH_CPU=vexii                                                    # 性能基准（仿真）
 E2E_CPU=vexii scripts/sim-e2e.sh                                              # 端到端（仿真 + TAP，E2E_CONNS 并发数）
 E2E_CPU=vexii E2E_ONLY=swap E2E_SWAP=1 scripts/sim-e2e.sh                     # 网线插反（PHY 0 接上游）；E2E_WAN_DHCP=1：WAN 走 DHCP
 E2E_CPU=vexii E2E_ONLY=keys E2E_CFLAGS=-DKEY_LONG_MS=300 scripts/sim-e2e.sh   # 按键（仿真寄存器按下）
+E2E_CPU=vexii E2E_ONLY=trojan scripts/sim-e2e.sh                              # 只测 Trojan（运行时 PUT /configs?save=false 加出站）
 ```
 
 ## 烧写（接板子的电脑上）
@@ -623,7 +701,7 @@ CABLE=ft2232 CONSOLE=jtag scripts/board.sh boot      # 比特流进 SRAM + 串�
   健康检查、温控和 X25519 自检；VMess 只在仿真里对 sing-box 测过。
 * 协议：
   * VLESS 只支持 REALITY（`flow` 为空或 `xtls-rprx-vision`），只在仿真和 Linux 端到端里对 sing-box 测过，没接过真实服务端。
-  * Trojan / vmess+tls 要校验证书链（RSA / ECDSA），没做。
+  * Trojan 只认 RSA 证书（Let's Encrypt 的 RSA 链可以，ECDSA 证书不行），不转发 UDP；vmess+tls 没做。
   * ws/grpc 传输、SS 插件（simple-obfs http 以外）、SS 2022 多用户都没有。
   * QUIC 系（Hysteria2/TUIC）在这块板子上不现实。
 * SOCKS5 / HTTP 出站不转发 UDP；UDP 规则按 IP 或 DNS 记录的域名匹配（不嗅探 QUIC 的 SNI）。

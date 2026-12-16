@@ -37,6 +37,7 @@
 #include "pc_proto.h"
 #include "pc_aead.h"
 #include "pc_crypto.h"
+#include "pc_tls13.h"
 
 #define REC_MAX     16384                /* Plaintext per record. */
 #define REC_OVH     (5 + 1 + 16)         /* Header, content type, tag. */
@@ -51,9 +52,6 @@ typedef struct {
     uint8_t have_uuid, have_pub, vision;
     char    sni[128];
 } vl_cfg_t;
-
-typedef struct { int hl; union { pc_sha256_t a; pc_sha512_t b; }; } th_t;   /* SHA-256 or SHA-384 */
-typedef struct { th_t i, o; } hk_t;                                          /* HMAC key */
 
 /* Handshake state (heap, freed once the handshake is done). */
 typedef struct {
@@ -113,85 +111,7 @@ static inline uint16_t ld16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[
 static inline size_t ld24(const uint8_t *p) { return (size_t)p[0] << 16 | (size_t)ld16(p + 1); }
 static inline uint8_t *p16(uint8_t *o, unsigned v) { st16(o, v); return o + 2; }
 
-/* TLS 1.3 key schedule (SHA-256 or SHA-384) ----------------------------------------------------- */
-
-
-static void th_init(th_t *t, int hl) {
-    t->hl = hl;
-    if (hl == 32) pc_sha256_init(&t->a); else pc_sha384_init(&t->b);
-}
-static void th_update(th_t *t, const uint8_t *m, size_t n) {
-    if (t->hl == 32) pc_sha256_update(&t->a, m, n); else pc_sha512_update(&t->b, m, n);
-}
-static void th_final(th_t *t, uint8_t *out) {
-    uint8_t f[64];
-    if (t->hl == 32) { pc_sha256_final(&t->a, out); return; }
-    pc_sha512_final(&t->b, f); memcpy(out, f, 48);
-}
-
-/* An HMAC key (at most hl bytes) as the hash states after its inner / outer pad (hk_t): a secret
- * that keys several HMACs (a traffic secret: key, iv, finished) costs its two pad blocks once. */
-static void hk_init(hk_t *k, int hl, const uint8_t *key, size_t klen) {
-    uint8_t pad[128];
-    size_t bs = hl == 32 ? 64 : 128;
-    memset(pad, 0x36, bs); for (size_t i = 0; i < klen; i++) pad[i] ^= key[i];
-    th_init(&k->i, hl); th_update(&k->i, pad, bs);
-    memset(pad, 0x5c, bs); for (size_t i = 0; i < klen; i++) pad[i] ^= key[i];
-    th_init(&k->o, hl); th_update(&k->o, pad, bs);
-    memset(pad, 0, sizeof(pad));
-}
-static void hk_mac(const hk_t *k, const uint8_t *m, size_t n, uint8_t *out) {
-    uint8_t inner[48];
-    th_t t = k->i;
-    th_update(&t, m, n); th_final(&t, inner);
-    t = k->o;
-    th_update(&t, inner, (size_t)t.hl); th_final(&t, out);
-}
-static void hmac(int hl, const uint8_t *key, size_t klen, const uint8_t *m, size_t n, uint8_t *out) {
-    hk_t k;
-    hk_init(&k, hl, key, klen); hk_mac(&k, m, n, out);
-    memset(&k, 0, sizeof(k));
-}
-
-/* HKDF-Expand-Label (outputs <= hl: one HMAC block) under a prepared secret. `out` may alias `ctx`. */
-static void expand_label(const hk_t *k, const char *label, const uint8_t *ctx,
-                         size_t clen, uint8_t *out, size_t olen) {
-    uint8_t info[2 + 1 + 6 + 16 + 1 + 48 + 1], t[48];
-    size_t ll = strlen(label), n = 0;
-    st16(info, olen); n = 2;
-    info[n++] = (uint8_t)(6 + ll);
-    memcpy(info + n, "tls13 ", 6); n += 6;
-    memcpy(info + n, label, ll); n += ll;
-    info[n++] = (uint8_t)clen;
-    if (clen) memcpy(info + n, ctx, clen);
-    n += clen;
-    info[n++] = 1;
-    hk_mac(k, info, n, t);
-    memcpy(out, t, olen);
-}
-
-static void hash_empty(int hl, uint8_t *out) {
-    static uint8_t cache[2][48], ready[2];
-    int i = hl == 48;
-    if (!ready[i]) { th_t t; th_init(&t, hl); th_final(&t, cache[i]); ready[i] = 1; }
-    memcpy(out, cache[i], (size_t)hl);
-}
-
-/* Derive-Secret(Early-Secret (no PSK), "derived", "") per hash. */
-static void early_derived(int hl, uint8_t *out) {
-    static uint8_t cache[2][48], ready[2];
-    int i = hl == 48;
-    if (!ready[i]) {
-        uint8_t z[48] = {0}, early[48], eh[48];
-        hk_t k;
-        hmac(hl, z, (size_t)hl, z, (size_t)hl, early);              /* HKDF-Extract(0, 0) */
-        hash_empty(hl, eh);
-        hk_init(&k, hl, early, (size_t)hl);
-        expand_label(&k, "derived", eh, (size_t)hl, cache[i], (size_t)hl);
-        ready[i] = 1;
-    }
-    memcpy(out, cache[i], (size_t)hl);
-}
+/* TLS 1.3 key schedule (SHA-256 or SHA-384): pc_tls13.h ------------------------------------------ */
 
 static void traffic_keys(const vl_sess_t *s, const hk_t *secret, uint8_t *key, uint8_t *iv) {
     expand_label(secret, "key", NULL, 0, key, s->alg->key_len);
@@ -211,11 +131,6 @@ static void tr_peek(const vl_hs_t *h, uint8_t *out) {
 }
 
 /* Records ---------------------------------------------------------------------------------------- */
-
-static void rec_nonce(const uint8_t iv[12], uint64_t seq, uint8_t n[12]) {
-    memcpy(n, iv, 12);
-    for (int i = 0; i < 8; i++) n[4 + i] ^= (uint8_t)(seq >> (56 - 8 * i));
-}
 
 /* Seals n bytes at r + 5 (or copied from p) with content type `type` into a record at r. */
 static size_t rec_seal(vl_sess_t *s, uint8_t *r, const uint8_t *p, size_t n, uint8_t type) {

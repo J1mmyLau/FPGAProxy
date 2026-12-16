@@ -30,7 +30,7 @@ FLASH="--flash-init=${OUT}/ruledb.bin"
 env/run.sh python3 sim/sim_router.py --cpu="${CPU}" --output-dir="${OUT}" --eth-tap --dts-only ${FLASH} \
     ${VX:+--vexii-extra="${VX}"} ${E2E_SIM_ARGS:-} >> build/sim-e2e-build.log 2>&1
 env/run.sh make -C sw/baremetal/router clean BUILD_DIR="${OUT}" >> build/sim-e2e-build.log 2>&1
-env/run.sh make -C sw/baremetal/router BUILD_DIR="${OUT}" CONFIG="${CFG}" PROFILE="${E2E_PROFILE:-}" EXTRA_CFLAGS="-DPROBE_FIRST_MS=400 -DPROBE_EARLY_MS=300 ${E2E_CFLAGS:-}" PROTOCOLS="ss vmess vless socks5 http" >> build/sim-e2e-build.log 2>&1
+env/run.sh make -C sw/baremetal/router BUILD_DIR="${OUT}" CONFIG="${CFG}" PROFILE="${E2E_PROFILE:-}" EXTRA_CFLAGS="-DPROBE_FIRST_MS=400 -DPROBE_EARLY_MS=300 ${E2E_CFLAGS:-}" PROTOCOLS="ss vmess vless trojan socks5 http" >> build/sim-e2e-build.log 2>&1
 env/run.sh python3 sim/sim_router.py --cpu="${CPU}" --output-dir="${OUT}" --eth-tap ${FLASH} \
     ${VX:+--vexii-extra="${VX}"} ${E2E_SIM_ARGS:-} --ram-init=sw/baremetal/router/router.bin --no-run >> build/sim-e2e-build.log 2>&1
 cp sw/baremetal/router/router.elf sw/baremetal/router/router.elf.map "${OUT}/"   # For the profile report of this run.

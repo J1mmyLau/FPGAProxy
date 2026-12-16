@@ -20,8 +20,11 @@ static inline uint32_t i9_bswap32(uint32_t x) {
 #define lwip_htonl(x) i9_bswap32((uint32_t)(x))
 #define LWIP_NO_INTTYPES_H 0
 #define LWIP_PLATFORM_DIAG(x)   do { printf x; } while (0)
-#define LWIP_PLATFORM_ASSERT(x) do { printf("lwIP assert: %s (%s:%d)\n", x, __FILE__, __LINE__); \
-                                     for (;;) ; } while (0)
+/* A failed assertion resets the board at once (main.c i9_assert_fail: the message, file and line go
+ * into the watchdog's reset record, shown by /version after the reboot). It looped forever before:
+ * the board stopped, LEDs frozen, the message gone to a console that is not wired out. */
+void i9_assert_fail(const char *msg, const char *file, int line) __attribute__((noreturn));
+#define LWIP_PLATFORM_ASSERT(x) i9_assert_fail(x, __FILE__, __LINE__)
 uint32_t i9_rand32(void);
 #define LWIP_RAND() i9_rand32()
 

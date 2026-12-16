@@ -111,12 +111,17 @@ def main(profile, groups_json, out, keep=None):
 
     # Outbounds of the router: the proxies named by policies (chained ones too), airport nodes.
     outbounds, chained = {}, {}
+    router_name = {}          # Surge proxy -> router name, if not the same (spaces: trojan nodes)
     def add_proxy(name):
         if name in outbounds: return True
         if name not in proxies: return False
         fields, opts = proxies[name]
-        if fields[0] != "ss" or any(k.startswith("plugin") for k in opts): return False
-        line = hr.ss_line(name, fields, opts)
+        if any(k.startswith("plugin") for k in opts): return False
+        if fields[0] == "ss": line = hr.ss_line(name, fields, opts)
+        elif fields[0] == "trojan":
+            router_name[name] = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:31]
+            line = hr.trojan_line(router_name[name], fields, opts)
+        else: return False
         if opts.get("underlying-proxy"):
             chained[name] = opts["underlying-proxy"].strip('"')
         outbounds[name] = line
@@ -136,7 +141,7 @@ def main(profile, groups_json, out, keep=None):
             t = region_of[policy]
         elif policy in proxies:
             if not add_proxy(policy): sys.exit(f"{policy}: proxy the router cannot use")
-            t = policy
+            t = router_name.get(policy, policy)
         elif policy in groups:
             g = groups[policy]
             kind = g["type"]
@@ -158,7 +163,7 @@ def main(profile, groups_json, out, keep=None):
                     members = []
                     for o in opts:
                         if o in node_of: m = node_of[o]
-                        elif o in proxies and o not in region_of and add_proxy(o): m = o
+                        elif o in proxies and o not in region_of and add_proxy(o): m = router_name.get(o, o)
                         elif o in groups: m = target(o, depth + 1)
                         else: continue
                         if m not in members: members.append(m)

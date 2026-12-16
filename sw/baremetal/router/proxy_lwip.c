@@ -492,7 +492,17 @@ static int decode_step(pconn_t *pc, uint8_t *buf, size_t take, size_t room, int 
     uint8_t *out = buf;
     pc_cpu_memcpy(snap, pc->sess, ss);
     long used = pc->proto->rx(pc->sess, buf, take, &out, &olen);
-    if (used < 0) return -1;
+    if (used < 0) {
+#ifndef PC_NO_TROJAN
+        static uint32_t last_tj;                    /* (Why a Trojan handshake failed: certificate...) */
+        if (pc_trojan_error && *pc_trojan_error && i9_now_ms() - last_tj > 5000) {
+            last_tj = i9_now_ms();
+            printf("proxy: trojan: %s\n", pc_trojan_error);
+        }
+        pc_trojan_error = "";
+#endif
+        return -1;
+    }
     size_t w = olen < room ? olen : room;
     if (!big && w < olen) { pc_cpu_memcpy(pc->sess, snap, ss); return 0; }   /* Not expected: room >= take. */
     if (w) {
@@ -671,15 +681,43 @@ static pconn_t *pend_head;
 static void pend(pconn_t *pc) {
     if (!pc->pend) { pc->pend = 1; pc->pend_next = pend_head; pend_head = pc; }
 }
+
+/* Time per main-loop pass for the proxy's pumps and teardowns: when a thousand connections open or
+ * close at once, the rest waits for the next pass (first in line) instead of the whole loop. */
+#ifndef PROXY_PASS_US
+#define PROXY_PASS_US 2000
+#endif
+#define PASS_CYCLES ((uint32_t)PROXY_PASS_US * (CONFIG_CLOCK_FREQUENCY / 1000000))
+static uint32_t pass_t0;
+static uint32_t n_pass_cut;             /* (Statistics: passes that left work for the next one.) */
+static int pass_over(void) { return (uint32_t)i9_cycles() - pass_t0 > PASS_CYCLES; }
+
+/* (Statistics: the longest of each part of a pass since the last print, in cycles.) */
+enum { PP_FLUSH, PP_PUMP, PP_MISC, PP_SCAN, PP_KILL, PP_SNIFF, PP_REAP, PP_N };
+static uint32_t pp_max[PP_N];
+static inline void pp_note(int i, uint32_t t0) {
+    uint32_t d = (uint32_t)i9_cycles() - t0;
+    if (d > pp_max[i]) pp_max[i] = d;
+}
+
 static void pend_flush(void) {
     pconn_t *list = pend_head;          /* (Those pended meanwhile: next pass.) */
     pend_head = NULL;
     hook_input = 1;
     while (list) {
+        if (pass_over()) {              /* The rest: next pass, before those pended meanwhile. */
+            pconn_t *t = list;
+            while (t->pend_next) t = t->pend_next;
+            t->pend_next = pend_head; pend_head = list;
+            n_pass_cut++;
+            break;
+        }
         pconn_t *pc = list;
         list = pc->pend_next;
         pc->pend = 0;
+        uint32_t t0 = (uint32_t)i9_cycles();
         if (pc->state != S_DEAD && pump(pc) < 0) conn_kill(pc, 1);
+        pp_note(PP_PUMP, t0);
     }
     hook_input = 0;
 }
@@ -1036,10 +1074,13 @@ int proxy_close_one(const char *id) {
 
 void proxy_poll(void) {
     static uint32_t last_resolve, last_period;
+    pass_t0 = (uint32_t)i9_cycles();
     netif_poll_all();                   /* Segments on the loopback (chain hops). */
     /* First the connections with events of this pass: their pumps set pc->last, so `now` is read
      * after them (else pc->last could be later than now: an unsigned "idle for ages"). */
     pend_flush();
+    pp_note(PP_FLUSH, pass_t0);
+    uint32_t t1 = (uint32_t)i9_cycles();
     uint32_t now = i9_now_ms();
     int wan_ready = netif_is_up(wan_if) && !ip4_addr_isany_val(*netif_ip4_addr(wan_if));
     if (wan_ready && now - last_resolve > 5000) {
@@ -1051,21 +1092,35 @@ void proxy_poll(void) {
      * retry of connections paused with data pending (no event of their own may come). */
     udp_proxy_poll();
     tcp_nat_poll();
+    pp_note(PP_MISC, t1);
     int periodic = now - last_period >= PERIOD_MS;
     if (!periodic && !kill_pending) return;
     if (periodic) last_period = now;
+    /* (Teardowns past the pass's time: the next pass; pumps: pended, done within the next one's.) */
+    int cut = 0;
+    uint32_t t2 = (uint32_t)i9_cycles(), t;
     for (pconn_t *pc = conns; pc; pc = pc->next) {
-        if (pc->kill) { conn_kill_now(pc); continue; }
+        if (pc->kill) {
+            if (!pass_over()) { t = (uint32_t)i9_cycles(); conn_kill_now(pc); pp_note(PP_KILL, t); } else cut = 1;
+            continue;
+        }
         if (!periodic) continue;
-        if (pc->state == S_SNIFF && (int32_t)(now - pc->deadline) >= 0) try_sniff(pc, 1);
-        else if (pc->state == S_RELAY && (int32_t)(now - pc->last) > IDLE_MS) { n_idle++; conn_kill(pc, 1); }
+        if (pc->state == S_SNIFF && (int32_t)(now - pc->deadline) >= 0) {
+            t = (uint32_t)i9_cycles(); try_sniff(pc, 1); pp_note(PP_SNIFF, t);
+        } else if (pc->state == S_RELAY && (int32_t)(now - pc->last) > IDLE_MS) { n_idle++; conn_kill(pc, 1); }
         else if (pc->state == S_RELAY && (pc->r_wmax > TCP_WND || pc->s_extra) &&
                  (int32_t)(now - pc->last) > WND_IDLE_MS) wnd_idle(pc);
-        else if (pc->state == S_RELAY && (pc->c_len || pc->r_len || pc->big || (pc->c_eof && !pc->fin_r))
-                 && pump(pc) < 0) conn_kill(pc, 1);
-        if (pc->kill) conn_kill_now(pc);
+        else if (pc->state == S_RELAY && (pc->c_len || pc->r_len || pc->big || (pc->c_eof && !pc->fin_r)))
+            pend(pc);
+        if (pc->kill) {
+            if (!pass_over()) { t = (uint32_t)i9_cycles(); conn_kill_now(pc); pp_note(PP_KILL, t); } else cut = 1;
+        }
     }
+    pp_note(PP_SCAN, t2);
+    n_pass_cut += (uint32_t)cut;
+    t = (uint32_t)i9_cycles();
     conn_reap();
+    pp_note(PP_REAP, t);
 }
 
 /* For the status LED: proxied connections open, and payload bytes moved so far (wrapping). */
@@ -1073,11 +1128,17 @@ uint32_t proxy_activity(uint32_t *bytes) { *bytes = (uint32_t)(bytes_up + bytes_
 
 void proxy_stats(void) {
     printf("proxy: %lu active (peak %lu), %lu total, %lu rejected, %lu evicted, %lu failed, %lu paused, "
-        "up %lu KB, down %lu KB, heap %lu KB free\n",
+        "up %lu KB, down %lu KB, heap %lu KB free, passes over time %lu\n",
         (unsigned long)n_active, (unsigned long)peak_active, (unsigned long)n_total,
         (unsigned long)n_rejected, (unsigned long)n_evicted, (unsigned long)n_failed,
         (unsigned long)n_paused, (unsigned long)(bytes_up >> 10), (unsigned long)(bytes_down >> 10),
-        (unsigned long)(heap_free() >> 10));
+        (unsigned long)(heap_free() >> 10), (unsigned long)n_pass_cut);
+#define PP_US(i) (unsigned long)(pp_max[i] / (CONFIG_CLOCK_FREQUENCY / 1000000))
+    printf("proxy pass, longest part: pumps %lu us (one %lu), lookups/probes/udp/nat %lu us, scan %lu us "
+           "(one teardown %lu, one sniff deadline %lu), reap %lu us\n", PP_US(PP_FLUSH), PP_US(PP_PUMP),
+           PP_US(PP_MISC), PP_US(PP_SCAN), PP_US(PP_KILL), PP_US(PP_SNIFF), PP_US(PP_REAP));
+#undef PP_US
+    memset(pp_max, 0, sizeof(pp_max));
     { extern uint32_t ethdma_stage_cycles __attribute__((weak));
       extern uint32_t ethdma_vain_empty __attribute__((weak)), ethdma_vain_held __attribute__((weak));
       printf("proxy crypto: %lu engine waits, %lu kcycles, %lu kcycles of them taking frames, "

@@ -19,7 +19,6 @@ import argparse
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hw"))
 
 from migen import *
-from migen.genlib.io import CRG
 
 from litex.gen import *
 from litex.build.generic_platform import Pins, Subsignal
@@ -105,14 +104,39 @@ class SimSystemMonitor(LiteXModule):
 
 # SimSoC -------------------------------------------------------------------------------------------
 
+class SimCRG(LiteXModule):
+    """sys clock domain with a reset input (rst) held RST_CYCLES: on the board a SoC reset (soc_rst,
+    the watchdog) resets the MMCM and sys stays in reset until it locks again (~10^4 cycles). With
+    migen's CRG (no rst), LiteX pulses the sys reset for one cycle: VexiiRiscv then came back with
+    its coherent DMA path out of step (frames written by the MAC DMA read back as stale zeros).
+
+    miss: of every miss + 1 SoC resets, only the last is taken; the others reach the CPU only (LiteX
+    resets it with soc_rst itself), as on the board with bitstreams before 2026-12-15, whose MMCM
+    caught the one-cycle soc_rst ~1 time in 4 (firmware: main.c soc_reset / full_reset_check)."""
+    RST_CYCLES = 1024
+    def __init__(self, clk, miss=0):
+        self.rst    = Signal()
+        self.cd_sys = ClockDomain()
+        self.cd_por = ClockDomain(reset_less=True)
+        cnt = Signal(max=self.RST_CYCLES + 1, reset=self.RST_CYCLES)
+        take = Signal()
+        if miss:
+            missed = Signal(max=miss + 1)                 # (por: kept across the resets.)
+            self.comb += take.eq(self.rst & (missed == miss))
+            self.sync.por += If(self.rst, If(missed == miss, missed.eq(0)).Else(missed.eq(missed + 1)))
+        else:
+            self.comb += take.eq(self.rst)
+        self.comb += [self.cd_sys.clk.eq(clk), self.cd_por.clk.eq(clk), self.cd_sys.rst.eq(cnt != 0)]
+        self.sync.por += If(take, cnt.eq(self.RST_CYCLES)).Elif(cnt != 0, cnt.eq(cnt - 1))
+
 class RouterSimSoC(SoCCore):
     def __init__(self, ram_init=[], eth_tap=False, cpu="vexriscv", flash_init=None, with_natfast=True,
-                 vexii_extra=""):
+                 vexii_extra="", soc_rst_miss=0):
         platform     = Platform()
         sys_clk_freq = int(100e6)  # Nominal, as the board: firmware timers map to the same cycle counts.
 
         cpu_kwargs, _ = cpu_select.configure(cpu, vexii_extra)
-        self.crg = CRG(platform.request("sys_clk"))
+        self.crg = SimCRG(platform.request("sys_clk"), miss=soc_rst_miss)
 
         SoCCore.__init__(self, platform, sys_clk_freq,
             ident                = "i9plus RISC-V Linux router (simulation)",
@@ -203,6 +227,7 @@ class RouterSimSoC(SoCCore):
         self.leds = LedChaser(pads=Signal(1), sys_clk_freq=sys_clk_freq)
         common.add_status_leds(self, Signal(8))
         common.add_keys(self)
+        common.add_watchdog(self, sys_clk_freq)
 
 def main():
     p = argparse.ArgumentParser(description="i9plus router SoC simulation.")
@@ -221,10 +246,21 @@ def main():
     p.add_argument("--dma-interleave", action="store_true", help="(Default.)")
     p.add_argument("--no-dma-interleave", action="store_true",
         help="DMA bus: one master at a time (default: the masters' bursts interleaved, as on the board).")
+    p.add_argument("--no-rsa",     action="store_true", help="No RSA engine.")
+    p.add_argument("--rsa-npe",    default=None, type=int, help="RSA engine elements (default 32).")
+    p.add_argument("--no-chacha",  action="store_true", help="No ChaCha20-Poly1305 engine (software ChaCha20).")
     p.add_argument("--sha256",     action="store_true", help="With the SHA-256 compression engine (not in the board build).")
     p.add_argument("--eth-tap-swap", action="store_true", help="PHY 0 on tap1 (WAN), PHY 1 on tap0 (LAN).")
     p.add_argument("--no-port-swap", action="store_true", help="Without the port swap crossbar.")
+    p.add_argument("--soc-rst-miss", default=0, type=int,
+        help="Of every N+1 SoC resets only the last is taken, the others reset the CPU only (old board CRG).")
     args = p.parse_args()
+    if args.no_rsa:
+        common.WITH_RSA = False
+    if args.rsa_npe:
+        common.RSA_NPE = args.rsa_npe
+    if args.no_chacha:
+        common.WITH_CHACHA = False
     if args.sha256:
         common.WITH_SHA256 = True
     if args.no_port_swap:
@@ -243,7 +279,7 @@ def main():
     if not args.no_dma_interleave:
         common.interleave_dma_bus()
     soc = RouterSimSoC(ram_init=ram_init, eth_tap=args.eth_tap, cpu=args.cpu, flash_init=flash_init,
-        with_natfast=not args.no_natfast, vexii_extra=args.vexii_extra)
+        with_natfast=not args.no_natfast, vexii_extra=args.vexii_extra, soc_rst_miss=args.soc_rst_miss)
     builder = Builder(soc,
         output_dir       = args.output_dir,
         csr_json         = os.path.join(args.output_dir, "csr.json"),

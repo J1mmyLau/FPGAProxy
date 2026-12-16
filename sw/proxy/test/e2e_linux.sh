@@ -5,6 +5,7 @@
 #                                            --> sing-box (vmess, socks5, http inbounds) --> HTTP
 #                                            --> sing-box (vless + REALITY, camouflage: openssl s_server)
 #                                                (flow xtls-rprx-vision: plain HTTP and HTTPS / TLS 1.3 inside)
+#                                            --> sing-box (trojan, TLS: RSA chain from test/mkx509.sh)
 # The outbound is chosen by the original destination IP (IP-CIDR rules), the target sent to the
 # proxy is the sniffed Host (127.0.0.2, where the HTTP server listens).
 set -u
@@ -102,6 +103,14 @@ PY
 site 8443 TLS_AES_128_GCM_SHA256
 site 8444 TLS_AES_256_GCM_SHA384
 site 8445 TLS_CHACHA20_POLY1305_SHA256
+# Trojan: chain test root (RSA-4096) <- intermediate <- leaf trojan.test (RSA-2048) on 8447, a
+# self-signed certificate for trojan.test on 8448; proxyd trusts the test root (PC_EXTRA_ROOT).
+X="$W/x509"; sh "$SRC/test/mkx509.sh" "$X" > /dev/null || { echo "FAIL mkx509.sh"; exit 1; }
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$X/self.key" -out "$X/self.pem" -days 2 -subj /CN=trojan.test \
+    -addext subjectAltName=DNS:trojan.test 2>/dev/null
+chmod -R a+rX "$X"
+FP=$(openssl x509 -in "$X/leaf.pem" -outform DER | sha256sum | cut -c1-64)
+TJ="\"users\": [{\"name\": \"t\", \"password\": \"tj-e2e-pw\"}]"
 KP=$(sing-box generate reality-keypair)
 RPRIV=$(echo "$KP" | sed -n 's/^PrivateKey: *//p'); RPUB=$(echo "$KP" | sed -n 's/^PublicKey: *//p')
 RPUB2=$(sing-box generate reality-keypair | sed -n 's/^PublicKey: *//p')
@@ -113,6 +122,8 @@ cat > "$W/sb.json" <<JSON
  "inbounds": [
   {"type": "vmess", "listen": "127.0.0.3", "listen_port": 10086, "users": [{"name": "t", "uuid": "$UUID", "alterId": 0}]},
   $(reality 8443) $(reality 8444) $(reality 8445) $(reality 8446 8443 xtls-rprx-vision)
+  {"type": "trojan", "listen": "127.0.0.3", "listen_port": 8447, $TJ, "tls": {"enabled": true, "certificate_path": "$X/chain.pem", "key_path": "$X/leaf.key"}},
+  {"type": "trojan", "listen": "127.0.0.3", "listen_port": 8448, $TJ, "tls": {"enabled": true, "certificate_path": "$X/self.pem", "key_path": "$X/self.key"}},
   {"type": "socks", "listen": "127.0.0.3", "listen_port": 1080, "users": [{"username": "u1", "password": "pw2"}]},
   {"type": "http", "listen": "127.0.0.3", "listen_port": 3128, "users": [{"username": "user", "password": "pa"}]}],
  "outbounds": [{"type": "direct"}]}
@@ -150,6 +161,12 @@ proxies:
   - {name: vl-vision, type: vless, server: 127.0.0.3, port: 8446, uuid: $UUID, tls: true, flow: xtls-rprx-vision, servername: www.example.test, reality-opts: {public-key: $RPUB, short-id: 0123456789abcdef}}
   - {name: vl-badkey, type: vless, server: 127.0.0.3, port: 8443, uuid: $UUID, tls: true, servername: www.example.test, reality-opts: {public-key: $RPUB2, short-id: 0123456789abcdef}}
   - {name: vl-badsid, type: vless, server: 127.0.0.3, port: 8443, uuid: $UUID, tls: true, servername: www.example.test, reality-opts: {public-key: $RPUB, short-id: 01234567}}
+  - {name: tj-pin, type: trojan, server: 127.0.0.3, port: 8447, password: tj-e2e-pw, sni: other.test, fingerprint: "$FP", udp: false}
+  - {name: tj-ca, type: trojan, server: 127.0.0.3, port: 8447, password: tj-e2e-pw, sni: trojan.test}
+  - {name: tj-skip, type: trojan, server: 127.0.0.3, port: 8448, password: tj-e2e-pw, skip-cert-verify: true}
+  - {name: tj-badpw, type: trojan, server: 127.0.0.3, port: 8447, password: wrong, sni: trojan.test}
+  - {name: tj-badname, type: trojan, server: 127.0.0.3, port: 8447, password: tj-e2e-pw, sni: b.trojan.test}
+  - {name: tj-untrusted, type: trojan, server: 127.0.0.3, port: 8448, password: tj-e2e-pw, sni: trojan.test}
   - name: s5-badauth
     type: socks5
     server: 127.0.0.3
@@ -178,9 +195,15 @@ rules:
   - IP-CIDR,127.0.0.26/32,vl-badkey
   - IP-CIDR,127.0.0.27/32,vl-badsid
   - IP-CIDR,127.0.0.28/32,vl-vision
+  - IP-CIDR,127.0.0.29/32,tj-pin
+  - IP-CIDR,127.0.0.30/32,tj-ca
+  - IP-CIDR,127.0.0.31/32,tj-skip
+  - IP-CIDR,127.0.0.32/32,tj-badpw
+  - IP-CIDR,127.0.0.33/32,tj-badname
+  - IP-CIDR,127.0.0.34/32,tj-untrusted
   - MATCH,ss-chacha
 YAML
-"$W/proxyd" -c "$W/proxy.yaml" -s -v >"$W/proxyd.log" 2>&1 &
+PC_EXTRA_ROOT="$X/root.der" "$W/proxyd" -c "$W/proxy.yaml" -s -v >"$W/proxyd.log" 2>&1 &
 PROXYD=$!
 sleep 1.5
 # Transparent redirect of uid 1000's TCP (proxyd and the servers run as root: no loop).
@@ -197,7 +220,7 @@ MD5=$(md5sum < "$W/www/blob" | cut -d' ' -f1)
 for p in 10:ss-chacha 11:ss-aes256 12:ss-aes128 13:ss22-aes128 14:ss22-chacha 15:ss22-aes256 \
          16:vmess-auto 17:vmess-aes-128-gcm 18:vmess-none 19:vmess-zero 20:socks5 21:http \
          23:vless-reality-aes-128-gcm 24:vless-reality-aes-256-gcm-sha384 25:vless-reality-chacha20 \
-         28:vless-reality-vision-plain-http; do
+         28:vless-reality-vision-plain-http 29:trojan-fingerprint 30:trojan-ca-chain 31:trojan-skip-cert-verify; do
     ip=127.0.0.${p%%:*}; name=${p#*:}
     r=$($C http://$ip/hello.txt -H "Host: 127.0.0.2")
     rm -f "$W/blob.out"; $C -o "$W/blob.out" http://$ip/blob -H "Host: 127.0.0.2"
@@ -222,9 +245,15 @@ set -- $d0; u0=$4 w0=$6; set -- $d1
 for p in 26:"wrong public key (relayed to the real site: its certificate fails the check)" 27:"unknown short id (relayed to the real site)"; do
     r=$($C http://127.0.0.${p%%:*}/hello.txt -H "Host: 127.0.0.2"); [ -z "$r" ] && ok "vless reality ${p#*:}: refused" || bad "vless ${p%%:*}: '$r'"
 done
+for p in 32:"wrong password (no reply)" 33:"certificate not for the server name" 34:"chain not ending at a trusted root"; do
+    r=$($C http://127.0.0.${p%%:*}/hello.txt -H "Host: 127.0.0.2"); [ -z "$r" ] && ok "trojan ${p#*:}: refused" || bad "trojan ${p%%:*}: '$r'"
+done
+grep -q "not for this server name" "$W/proxyd.log" && grep -q "does not end at a trusted root" "$W/proxyd.log" \
+    && ok "trojan: refusals logged with their reason" || bad "trojan: refusal reasons not logged"
+r=$($C -k https://127.0.0.29/hello.txt); [ "$r" = hello ] && ok "HTTPS (TLS 1.3 inside) via trojan" || bad "https via trojan: '$r'"
 r=$($C http://127.0.0.4/hello.txt -H "Host: x"); [ "$r" = hello ] && ok "IP-CIDR DIRECT" || bad "DIRECT: '$r'"
 as curl -s -m 5 http://127.0.0.2/hello.txt -H "Host: a.blocked.test" >/dev/null && bad "REJECT not applied" || ok "DOMAIN-SUFFIX REJECT"
-for ip in 127.0.0.10 127.0.0.14 127.0.0.16 127.0.0.20 127.0.0.23 127.0.0.28; do
+for ip in 127.0.0.10 127.0.0.14 127.0.0.16 127.0.0.20 127.0.0.23 127.0.0.28 127.0.0.29 127.0.0.30; do
     r=$(as python3 -c "
 import socket; s=socket.create_connection(('$ip', 2121), timeout=10)
 b=s.recv(100); s.sendall(b'ping'); print(b.decode().strip(), s.recv(100).decode())" 2>&1)
@@ -256,6 +285,13 @@ pids=""
 for i in $(seq 1 30); do as timeout 60 curl -s -m 30 http://127.0.0.$((23 + i % 3))/hello.txt -H "Host: 127.0.0.2" > "$W/vpar$i" & pids="$pids $!"; done
 wait $pids
 n=$(cat "$W"/vpar* | grep -c hello); [ "$n" = 30 ] && ok "30 parallel VLESS-REALITY handshakes" || bad "parallel vless: $n/30"
+pids=""
+for i in $(seq 1 30); do as timeout 60 curl -s -m 30 http://127.0.0.$((29 + i % 3))/hello.txt -H "Host: 127.0.0.2" > "$W/tpar$i" & pids="$pids $!"; done
+wait $pids
+n=$(cat "$W"/tpar* | grep -c hello); [ "$n" = 30 ] && ok "30 parallel Trojan handshakes (fingerprint / CA chain / skip)" || bad "parallel trojan: $n/30"
+kill -USR1 $PROXYD; sleep 0.3; t=$(grep -o "trojan handshakes [0-9]* chains [0-9]* cached [0-9]*" "$W/proxyd.log" | tail -1)
+set -- $t
+[ "${5:-0}" = 1 ] && [ "${7:-0}" -ge 10 ] && ok "trojan: the chain verified once, then from the cache ($t)" || bad "trojan counters: '$t'"
 kill -USR1 $PROXYD; sleep 0.5
 tail -n 1 "$W/proxyd.log"
 grep -ih "error\|fail\|invalid\|panic" "$W"/ss*.log "$W/sb.log" | sort | uniq -c | head -8

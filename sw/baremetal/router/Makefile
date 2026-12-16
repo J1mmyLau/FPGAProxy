@@ -17,11 +17,12 @@ LWIP_SRCS = core/init.c core/def.c core/dns.c core/inet_chksum.c core/ip.c core/
             core/ipv4/icmp.c core/ipv4/ip4.c core/ipv4/ip4_addr.c core/ipv4/ip4_frag.c netif/ethernet.c \
             apps/sntp/sntp.c
 APP_SRCS  = main.c netif_liteeth.c netif_ethdma.c dhcpd.c dnsrelay.c proxy_lwip.c udp_proxy.c nat_icmp.c \
-            tcp_nat.c control.c flash.c thermal.c probe.c x25519_hw.c sha256_hw.c portdet.c keys.c
+            tcp_nat.c control.c flash.c thermal.c probe.c x25519_hw.c sha256_hw.c rsa_hw.c portdet.c keys.c
 # Protocol plug-ins compiled in (ss and vmess always; add socks5 / http when needed).
-PROTOCOLS ?= ss vmess vless
+PROTOCOLS ?= ss vmess vless trojan
 CORE_SRCS = pc_crypto.c pc_aes.c pc_hash.c pc_aead.c pc_x25519.c proto_ss.c proto_vmess.c pc_registry.c pc_config.c \
             $(if $(filter vless,$(PROTOCOLS)),proto_vless.c) \
+            $(if $(filter trojan,$(PROTOCOLS)),proto_trojan.c pc_x509.c pc_rsa.c pc_roots.c) \
             pc_ruledb.c \
             $(if $(filter socks5 http,$(PROTOCOLS)),proto_socks.c)
 
@@ -29,7 +30,7 @@ OBJS = $(OBJDIR)/crt0.o $(APP_SRCS:%.c=$(OBJDIR)/%.o) $(CORE_SRCS:%.c=$(OBJDIR)/
        $(OBJDIR)/platform.o $(OBJDIR)/config_blob.o $(LWIP_SRCS:%.c=$(OBJDIR)/lwip/%.o)
 
 CFLAGS += $(if $(filter socks5,$(PROTOCOLS)),,-DPC_NO_SOCKS5) $(if $(filter http,$(PROTOCOLS)),,-DPC_NO_HTTP)
-CFLAGS += $(if $(filter vless,$(PROTOCOLS)),,-DPC_NO_VLESS)
+CFLAGS += $(if $(filter vless,$(PROTOCOLS)),,-DPC_NO_VLESS) $(if $(filter trojan,$(PROTOCOLS)),,-DPC_NO_TROJAN)
 CFLAGS += -include $(COMMON)/i9_builtins.h
 CFLAGS += $(EXTRA_CFLAGS)              # (A/B builds: -D overrides of the #ifndef tunables.)
 CFLAGS += $(if $(PROFILE),-DI9_PROFILE) -O3 -I. -I$(CORE) -I$(GEN) -I$(LWIP)/src/include -fno-strict-aliasing -Wno-address
@@ -90,5 +91,9 @@ router.elf: $(OBJS) $(COMMON)/linker.ld
 
 clean:
 	rm -rf $(OBJDIR) router.elf router.bin router.flash.bin router.elf.map
+
+# Header dependencies (common.mak's -MD): a changed header rebuilds the objects that include it.
+# (CFLAGS / EXTRA_CFLAGS changes do not: make clean first.)
+-include $(OBJS:.o=.d)
 
 .PHONY: all clean

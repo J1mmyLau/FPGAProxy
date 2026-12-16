@@ -1,0 +1,177 @@
+diff -ruN d/src/core/tcp.c e/src/core/tcp.c
+--- d/src/core/tcp.c	2026-12-15 04:11:16
++++ e/src/core/tcp.c	2026-12-15 04:11:29
+@@ -947,6 +947,7 @@
+     res = ERR_MEM;
+     goto done;
+   }
++  lpcb->pprev = NULL;
+   lpcb->callback_arg = pcb->callback_arg;
+   lpcb->local_port = pcb->local_port;
+   lpcb->state = LISTEN;
+@@ -1497,14 +1498,7 @@
+       enum tcp_state last_state;
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_active_pcbs list. */
+-      if (prev != NULL) {
+-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
+-        prev->next = pcb->next;
+-      } else {
+-        /* This PCB was the first. */
+-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_active_pcbs", tcp_active_pcbs == pcb);
+-        tcp_active_pcbs = pcb->next;
+-      }
++      TCP_UNLINK(pcb);
+ 
+       if (pcb_reset) {
+         tcp_rst(pcb, pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
+@@ -1563,14 +1557,7 @@
+       struct tcp_pcb *pcb2;
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_tw_pcbs list. */
+-      if (prev != NULL) {
+-        LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_tw_pcbs", pcb != tcp_tw_pcbs);
+-        prev->next = pcb->next;
+-      } else {
+-        /* This PCB was the first. */
+-        LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_tw_pcbs", tcp_tw_pcbs == pcb);
+-        tcp_tw_pcbs = pcb->next;
+-      }
++      TCP_UNLINK(pcb);
+       pcb2 = pcb;
+       pcb = pcb->next;
+       tcp_free(pcb2);
+diff -ruN d/src/core/tcp_in.c e/src/core/tcp_in.c
+--- d/src/core/tcp_in.c	2026-12-15 04:11:16
++++ e/src/core/tcp_in.c	2026-12-15 04:11:16
+@@ -354,8 +354,10 @@
+          arrivals). */
+       LWIP_ASSERT("tcp_input: pcb->next != pcb (before cache)", pcb->next != pcb);
+       if (prev != NULL) {
+-        prev->next = pcb->next;
++        TCP_UNLINK(pcb);
+         pcb->next = tcp_active_pcbs;
++        tcp_active_pcbs->pprev = &pcb->next;
++        pcb->pprev = &tcp_active_pcbs;
+         tcp_active_pcbs = pcb;
+       } else {
+         TCP_STATS_INC(tcp.cachehit);
+@@ -457,9 +459,11 @@
+          lookups will be faster (we exploit locality in TCP segment
+          arrivals). */
+       if (prev != NULL) {
+-        ((struct tcp_pcb_listen *)prev)->next = lpcb->next;
++        TCP_UNLINK(lpcb);
+         /* our successor is the remainder of the listening list */
+         lpcb->next = tcp_listen_pcbs.listen_pcbs;
++        tcp_listen_pcbs.listen_pcbs->pprev = &lpcb->next;
++        lpcb->pprev = &tcp_listen_pcbs.listen_pcbs;
+         /* put this listening pcb at the head of the listening list */
+         tcp_listen_pcbs.listen_pcbs = lpcb;
+       } else {
+diff -ruN d/src/include/lwip/priv/tcp_priv.h e/src/include/lwip/priv/tcp_priv.h
+--- d/src/include/lwip/priv/tcp_priv.h	2026-12-15 04:11:16
++++ e/src/include/lwip/priv/tcp_priv.h	2026-12-15 04:33:07
+@@ -359,68 +359,40 @@
+ #ifndef TCP_DEBUG_PCB_LISTS
+ #define TCP_DEBUG_PCB_LISTS 0
+ #endif
+-#if TCP_DEBUG_PCB_LISTS
+-#define TCP_REG(pcbs, npcb) do {\
+-                            struct tcp_pcb *tcp_tmp_pcb; \
+-                            LWIP_DEBUGF(TCP_DEBUG, ("TCP_REG %p local port %"U16_F"\n", (void *)(npcb), (npcb)->local_port)); \
+-                            for (tcp_tmp_pcb = *(pcbs); \
+-          tcp_tmp_pcb != NULL; \
+-        tcp_tmp_pcb = tcp_tmp_pcb->next) { \
+-                                LWIP_ASSERT("TCP_REG: already registered", tcp_tmp_pcb != (npcb)); \
+-                            } \
+-                            LWIP_ASSERT("TCP_REG: pcb->state != CLOSED", ((pcbs) == &tcp_bound_pcbs) || ((npcb)->state != CLOSED)); \
+-                            (npcb)->next = *(pcbs); \
+-                            LWIP_ASSERT("TCP_REG: npcb->next != npcb", (npcb)->next != (npcb)); \
+-                            *(pcbs) = (npcb); \
+-                            LWIP_ASSERT("TCP_REG: tcp_pcbs sane", tcp_pcbs_sane()); \
+-              tcp_timer_needed(); \
+-                            } while(0)
+-#define TCP_RMV(pcbs, npcb) do { \
+-                            struct tcp_pcb *tcp_tmp_pcb; \
+-                            LWIP_ASSERT("TCP_RMV: pcbs != NULL", *(pcbs) != NULL); \
+-                            LWIP_DEBUGF(TCP_DEBUG, ("TCP_RMV: removing %p from %p\n", (void *)(npcb), (void *)(*(pcbs)))); \
+-                            if(*(pcbs) == (npcb)) { \
+-                               *(pcbs) = (*pcbs)->next; \
+-                            } else for (tcp_tmp_pcb = *(pcbs); tcp_tmp_pcb != NULL; tcp_tmp_pcb = tcp_tmp_pcb->next) { \
+-                               if(tcp_tmp_pcb->next == (npcb)) { \
+-                                  tcp_tmp_pcb->next = (npcb)->next; \
+-                                  break; \
+-                               } \
+-                            } \
+-                            (npcb)->next = NULL; \
+-                            LWIP_ASSERT("TCP_RMV: tcp_pcbs sane", tcp_pcbs_sane()); \
+-                            LWIP_DEBUGF(TCP_DEBUG, ("TCP_RMV: removed %p from %p\n", (void *)(npcb), (void *)(*(pcbs)))); \
+-                            } while(0)
++/* (lwip-patches/0014) Each pcb keeps the link that points to it (pprev: the list head or the
++   previous pcb's next): TCP_RMV unlinks it in O(1). It walked the list for the pcb before: with
++   ~2000 active connections, one SDRAM cache miss per pcb made each close cost ~0.4 ms. */
++#define TCP_UNLINK(npcb)                           \
++  do {                                             \
++    if ((npcb)->pprev != NULL) {                   \
++      *(npcb)->pprev = (npcb)->next;               \
++      if ((npcb)->next != NULL) {                  \
++        (npcb)->next->pprev = (npcb)->pprev;       \
++      }                                            \
++      (npcb)->pprev = NULL;                        \
++    }                                              \
++  } while (0)
+ 
+-#else /* LWIP_DEBUG */
+-
+ #define TCP_REG(pcbs, npcb)                        \
+   do {                                             \
+-    (npcb)->next = *pcbs;                          \
++    LWIP_ASSERT("TCP_REG: pcb not in a list", (npcb)->pprev == NULL); \
++    (npcb)->next = *(pcbs);                        \
++    if ((npcb)->next != NULL) {                    \
++      (npcb)->next->pprev = &(npcb)->next;         \
++    }                                              \
++    (npcb)->pprev = (pcbs);                        \
+     *(pcbs) = (npcb);                              \
+     tcp_timer_needed();                            \
+   } while (0)
+ 
+ #define TCP_RMV(pcbs, npcb)                        \
+   do {                                             \
+-    if(*(pcbs) == (npcb)) {                        \
+-      (*(pcbs)) = (*pcbs)->next;                   \
+-    }                                              \
+-    else {                                         \
+-      struct tcp_pcb *tcp_tmp_pcb;                 \
+-      for (tcp_tmp_pcb = *pcbs;                    \
+-          tcp_tmp_pcb != NULL;                     \
+-          tcp_tmp_pcb = tcp_tmp_pcb->next) {       \
+-        if(tcp_tmp_pcb->next == (npcb)) {          \
+-          tcp_tmp_pcb->next = (npcb)->next;        \
+-          break;                                   \
+-        }                                          \
+-      }                                            \
+-    }                                              \
++    LWIP_ASSERT("TCP_RMV: pcb in this list", (npcb)->pprev == NULL || *(npcb)->pprev == (npcb)); \
++    LWIP_UNUSED_ARG(pcbs);                         \
++    TCP_UNLINK(npcb);                              \
+     (npcb)->next = NULL;                           \
+-  } while(0)
++  } while (0)
+ 
+-#endif /* LWIP_DEBUG */
+ 
+ #if LWIP_TCP_PCB_HASH
+ /* Index of the connections (active and TIME-WAIT pcbs) by address/port 4-tuple: tcp_input finds a
+diff -ruN d/src/include/lwip/tcp.h e/src/include/lwip/tcp.h
+--- d/src/include/lwip/tcp.h	2026-12-15 04:11:16
++++ e/src/include/lwip/tcp.h	2026-12-15 04:11:16
+@@ -222,6 +222,7 @@
+  */
+ #define TCP_PCB_COMMON(type) \
+   type *next; /* for the linked list */ \
++  type **pprev; /* the link pointing to this pcb (list head or previous pcb's next): O(1) removal */ \
+   void *callback_arg; \
+   TCP_PCB_EXTARGS \
+   enum tcp_state state; /* TCP state */ \

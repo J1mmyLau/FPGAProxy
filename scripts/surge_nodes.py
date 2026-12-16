@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Router outbounds from Surge proxy lines: ss (AEAD / 2022, simple-obfs http) lines converted to
-the router's mihomo-style outbounds, and the 1x nodes of a few regions of a subscription (Surge's
+"""Router outbounds from Surge proxy lines: ss (AEAD / 2022, simple-obfs http) and trojan lines
+converted to the router's mihomo-style outbounds, and the 1x nodes of a few regions of a subscription (Surge's
 managed profile) picked and renamed to short ASCII names. Used by surge_router.py."""
 import re, sys
 
@@ -21,6 +21,21 @@ def ss_line(name, f, kv):
         if kv["obfs"] != "http": sys.exit(f"{name}: obfs {kv['obfs']}: only http is supported")
         line += f', plugin: obfs, plugin-opts: {{mode: http, host: {kv.get("obfs-host", "www.bing.com")}}}'
     return line + "}"
+
+def trojan_line(name, f, kv):
+    """Router outbound for a Surge trojan line: TLS 1.3, the server's RSA certificate checked against
+    the router's roots (or its fingerprint, or skip-cert-verify); TCP only (no UDP, no ws)."""
+    pw = kv["password"].strip('"')
+    if '"' in pw or "\\" in pw: sys.exit(f"{name}: password needs escaping")
+    if kv.get("ws") == "true" or kv.get("shadow-tls-password"): sys.exit(f"{name}: trojan over ws / shadow-tls: not supported")
+    line = f'{{name: {name}, type: trojan, server: {f[1]}, port: {int(f[2])}, password: "{pw}"'
+    sni = kv.get("sni", "").strip('"')
+    if sni == "off": sys.exit(f"{name}: sni=off: not supported")
+    if sni: line += f", sni: {sni}"
+    if kv.get("skip-cert-verify") in ("true", "1"): line += ", skip-cert-verify: true"
+    fp = kv.get("server-cert-fingerprint-sha256", "").strip('"')
+    if fp: line += f", fingerprint: {fp}"
+    return line + ", udp: false}"
 
 def airport_nodes(path, names=None):
     """{region: [(name, line)]}: the 1x ss nodes of AIRPORT_REGIONS, renamed to short ASCII names
