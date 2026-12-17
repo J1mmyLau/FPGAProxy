@@ -42,7 +42,7 @@ static const char *conf =
     "  - MATCH,auto\n";
 
 static int route(pc_config_t *c, const char *dom, uint32_t ip) {
-    pc_match_t m = {dom, ip, 0x0a000001, 443, 0};
+    pc_match_t m = {dom, ip, 0x0a000001, 443, 0, NULL};
     return pc_route(c, &m, NULL);
 }
 
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     cfg = pc_config_load(c2, &err, &line);
     CHECK(cfg && cfg->n_groups == 2 && cfg->groups[0].n == 3 && !strcmp(cfg->secret, "abc"), "groups, block list members (%s)", err ? err : "ok");
     if (cfg) {
-        pc_match_t m = {"www.example.org", 0x01020304, 0x0a000001, 443, 0};
+        pc_match_t m = {"www.example.org", 0x01020304, 0x0a000001, 443, 0, NULL};
         int r = pc_route(cfg, &m, NULL);
         CHECK(r == 1, "suffix (rule 4) before exact (rule 6) and ip (rule 5): TOP -> PROXY -> b (%d)", r);
         m.dst_port = 123;
@@ -102,6 +102,30 @@ int main(int argc, char **argv) {
         CHECK(pc_group_select(cfg, "PROXY", "DIRECT") == 0 && pc_route(cfg, &m, NULL) == PC_TARGET_DIRECT, "PROXY -> DIRECT");
         CHECK(pc_group_select(cfg, "TOP", "nope") < 0 && pc_group_select(cfg, "a", "b") < 0, "bad selections refused");
         CHECK(cfg->n_skipped == 1, "AND rule skipped");
+        {   /* SRC-MAC: a LAN device (the router passes the client's MAC when it knows it). */
+            const char *c3 = "proxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x}\n"
+                             "rules:\n  - SRC-MAC,AA:bb:cc:00:11:22,DIRECT\n  - SRC-MAC,aa-bb-cc-00-11-33,a\n"
+                             "  - DOMAIN-SUFFIX,example.org,a\n  - MATCH,a\n";
+            const char *e3; int l3, r3;
+            pc_config_t *k = pc_config_load(c3, &e3, &l3);
+            CHECK(k && k->n_srcmac == 2 && k->first_domain_rule == 2, "SRC-MAC parsed (%s)", k ? "ok" : e3);
+            if (k) {
+                static const uint8_t m1[6] = {0xaa, 0xbb, 0xcc, 0x00, 0x11, 0x22}, m2[6] = {0xaa, 0xbb, 0xcc, 0x00, 0x11, 0x33},
+                                     m3[6] = {0xaa, 0xbb, 0xcc, 0x00, 0x11, 0x23};
+                pc_match_t mm = {"www.example.org", 0x01020304, 0x0a000001, 443, 0, m1};
+                CHECK(pc_route(k, &mm, &r3) == PC_TARGET_DIRECT && r3 == 0, "SRC-MAC device -> DIRECT before domain rules");
+                mm.src_mac = m2;
+                CHECK(pc_route(k, &mm, &r3) == 0 && r3 == 1, "SRC-MAC ('-' separators) -> a");
+                mm.src_mac = m3; mm.domain = "x.net";
+                CHECK(pc_route(k, &mm, &r3) == 0 && r3 == 3, "other MAC -> the rest of the rules");
+                mm.src_mac = NULL;
+                CHECK(pc_route(k, &mm, &r3) == 0 && r3 == 3, "MAC not known -> the rest of the rules");
+                pc_config_free(k);
+            }
+            k = pc_config_load("rules:\n  - SRC-MAC,aa:bb:cc:00:11,DIRECT\n", &e3, &l3);
+            CHECK(!k, "bad SRC-MAC refused (%s)", k ? "loaded" : e3);
+            if (k) pc_config_free(k);
+        }
         pc_config_free(cfg);
     }
 
@@ -127,7 +151,7 @@ int main(int argc, char **argv) {
             CHECK(sf->kind == PC_GROUP_FALLBACK && sf->timeout == 2000 && sf->interval == 300 &&
                   !strcmp(sf->url, PC_CHECK_URL) && top->kind == PC_GROUP_SELECT, "fallback defaults, select");
             uint16_t d[PC_MAX_OUTBOUNDS] = {0};
-            pc_match_t m = {NULL, 0x08080808, 1, 443, 0};
+            pc_match_t m = {NULL, 0x08080808, 1, 443, 0, NULL};
             CHECK(pc_group_autoselect(cfg, d, NULL) == 0 && pc_route(cfg, &m, NULL) == 0, "nothing measured: unchanged");
             d[0] = 300; d[1] = 120; d[2] = 200;
             int ch = pc_group_autoselect(cfg, d, NULL);
@@ -229,7 +253,7 @@ int main(int argc, char **argv) {
             };
             int ok = 1;
             for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
-                pc_match_t m = {t[i].d, t[i].ip, 0, 80, 0};
+                pc_match_t m = {t[i].d, t[i].ip, 0, 80, 0, NULL};
                 int r = pc_route(cfg, &m, NULL);
                 if (r != t[i].want) { printf("  case %zu (%s %08x): %d, expected %d\n", i, t[i].d ? t[i].d : "-", (unsigned)t[i].ip, r, t[i].want); ok = 0; }
             }

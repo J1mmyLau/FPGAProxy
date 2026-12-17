@@ -424,7 +424,7 @@ VMess 和 SS 2022 带时间戳，固件先用 SNTP 对时，对时之前不建�
 **配置与规则**
 
 - 配置是 mihomo 风格 YAML 的子集。
-- 支持的规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`DST-PORT`、`NETWORK`、`GEOIP`、`GEOSITE`、`RULE-SET`、`MATCH`，以及 `select` 型代理组。
+- 支持的规则：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`SRC-MAC`、`DST-PORT`、`NETWORK`、`GEOIP`、`GEOSITE`、`RULE-SET`、`MATCH`，以及 `select` 型代理组。
 - 匹配不逐条比较：精确域名、域名后缀和 IP-CIDR 前缀分别建哈希索引，代价与规则条数无关。主机上 5 万条规则加载 37 ms，每次匹配 0.4 µs。
 - 大规则集（国家 IP 段、GEOSITE、rule-providers）用 `scripts/mkruledb.py` 生成数据库，放在 Flash 里原地查找，不占内存：
   - IP 段合并成有序区间，二分查找；

@@ -274,8 +274,8 @@ static void proxy_json(obuf_t *o, const pc_config_t *c, int t) {
 
 static const char *rule_kind(uint8_t t) {
     static const char *k[] = {"Domain", "DomainSuffix", "DomainKeyword", "IPCIDR", "SrcIPCIDR", "DstPort",
-                              "Network", "GeoIP", "GeoSite", "RuleSet", "Match"};
-    return t <= PC_RULE_MATCH ? k[t] : "?";
+                              "Network", "GeoIP", "GeoSite", "RuleSet", "Match", "SrcMAC"};
+    return t <= PC_RULE_SRCMAC ? k[t] : "?";
 }
 
 static const char *req_query = "";        /* The request's query string (after '?'). */
@@ -482,6 +482,12 @@ static int handle(const char *method, char *path, const char *req, const char *b
         ob_need(o, 256);
         if (o->oom) return 500;
         o->n += keys_json(o->p + o->n, o->cap - o->n);
+        return 200;
+    }
+    if (!strcmp(path, "/dhcp")) {            /* The LAN's leases (MAC, host name: for SRC-MAC rules). */
+        ob_need(o, 128 * 192 + 64);
+        if (o->oom) return 500;
+        o->n += dhcpd_json(o->p + o->n, o->cap - o->n);
         return 200;
     }
     if (!strcmp(path, "/thermal")) {

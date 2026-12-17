@@ -21,6 +21,7 @@
  *     - DOMAIN,example.com,REJECT
  *     - IP-CIDR,10.0.0.0/8,DIRECT
  *     - SRC-IP-CIDR,192.168.10.50/32,DIRECT
+ *     - SRC-MAC,aa:bb:cc:dd:ee:ff,DIRECT   # router: a LAN device by its MAC (also behind an access point)
  *     - DST-PORT,123,DIRECT          # also ranges: 1000-2000
  *     - NETWORK,udp,PROXY
  *     - GEOIP,CN,DIRECT              # \
@@ -47,12 +48,12 @@
 #define PC_TARGET_REJECT (-2)
 
 enum { PC_RULE_DOMAIN, PC_RULE_SUFFIX, PC_RULE_KEYWORD, PC_RULE_IPCIDR, PC_RULE_SRCIP, PC_RULE_DSTPORT,
-       PC_RULE_NETWORK, PC_RULE_GEOIP, PC_RULE_GEOSITE, PC_RULE_SET, PC_RULE_MATCH };
+       PC_RULE_NETWORK, PC_RULE_GEOIP, PC_RULE_GEOSITE, PC_RULE_SET, PC_RULE_MATCH, PC_RULE_SRCMAC };
 
 typedef struct {
     uint8_t  type, plen;
     int16_t  target;        /* Outbound, group (PC_MAX_OUTBOUNDS + g), DIRECT or REJECT. */
-    uint32_t a, b;          /* IP/mask, port range, network, database sections. */
+    uint32_t a, b;          /* IP/mask, port range, network, database sections, MAC (4 + 2 bytes). */
     uint32_t str;           /* Payload in the string pool (domain, keyword, name...). */
 } pc_rule_t;
 
@@ -108,6 +109,7 @@ typedef struct pc_config {
     int           n_linear;
     int           match_rule;
     int           first_domain_rule;       /* Index of the first rule that looks at the name (INT_MAX: none). */
+    int           n_srcmac;                /* SRC-MAC rules (callers look the client's MAC up only then). */
     char         *text;                    /* The source text (kept for the control API). */
     uint32_t      text_len;
 } pc_config_t;
@@ -123,6 +125,7 @@ typedef struct {
     uint32_t    src_ip;
     uint16_t    dst_port;
     uint8_t     udp;
+    const uint8_t *src_mac; /* The client's MAC (router: LAN frames), NULL if not known. */
 } pc_match_t;
 
 /* Route a connection: outbound index (groups resolved to their selection), DIRECT or REJECT.

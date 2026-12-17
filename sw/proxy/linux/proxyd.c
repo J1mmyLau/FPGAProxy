@@ -152,7 +152,7 @@ static void conn_reap(void) {
 
 static int start_remote(conn_t *c) {
     uint32_t ip = ntohl(c->odst.sin_addr.s_addr);
-    pc_match_t mt = {c->host[0] ? c->host : NULL, ip, 0, ntohs(c->odst.sin_port), 0};
+    pc_match_t mt = {c->host[0] ? c->host : NULL, ip, 0, ntohs(c->odst.sin_port), 0, NULL};
     c->target = pc_route(cfg, &mt, NULL);
     if (verbose) logm("proxyd: %s:%u host=%s -> %s", inet_ntoa(c->odst.sin_addr), ntohs(c->odst.sin_port),
         c->host[0] ? c->host : "-", c->target >= 0 ? cfg->outbounds[c->target].name :

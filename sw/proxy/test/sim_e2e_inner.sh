@@ -322,8 +322,31 @@ print(socket.inet_ntoa(d.recvfrom(512)[0][-4:]))" 2>&1)
     $C -o $W/blob.nat http://$ip/blob -H "Host: dl.nat.test"; cmp -s www/blob $W/blob.nat && ok "${MB} MB download DIRECT by NAT ($ip) intact" || bad "nat download ($ip)"
     r=$($C -X POST --data-binary @www/blob http://$ip/upload -H "Host: dl.nat.test")
     [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload DIRECT by NAT (md5 verified)" || bad "nat upload: '$r'"
-    sleep 3
-    console | grep -aq "perf: dl.nat.test DIRECT-NAT" && ok "DIRECT by NAT: not through the proxy (perf: DIRECT-NAT)" || bad "no DIRECT-NAT flow"
+    wait_for "perf: dl.nat.test DIRECT-NAT" 60 && ok "DIRECT by NAT: not through the proxy (perf: DIRECT-NAT)" || bad "no DIRECT-NAT flow"
+    srcmac_test
+}
+# A device DIRECT by its MAC (SRC-MAC rule, first): its TCP to an address the proxy would take
+# (10.0.0.1, no name) goes by NAT from the SYN on; the MAC from the router's ARP table.
+srcmac_test() {
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r n0 mac i
+    A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
+    mac=$(cat /sys/class/net/tap0/address)
+    r=$(A $API/dhcp); case "$r" in '{"leases":['*']}') ok "API: GET /dhcp ($r)";; *) bad "GET /dhcp: '$r'";; esac
+    A $API/configs/raw > $W/cfg-mac0.yaml
+    python3 - $W/cfg-mac0.yaml "$mac" > $W/cfg-mac.yaml <<'PY'
+import re, sys
+s, n = re.subn(r"(?m)^rules:\n", lambda m: m.group(0) + f"  - SRC-MAC,{sys.argv[2]},DIRECT\n", open(sys.argv[1]).read(), 1)
+assert n == 1
+sys.stdout.write(s)
+PY
+    r=$(A -X PUT --data-binary @$W/cfg-mac.yaml "$API/configs?save=false")
+    case "$r" in *'"skipped":0'*'"saved":false'*) ;; *) bad "SRC-MAC config: '$r'"; return;; esac
+    n0=$(console | grep -ac "DIRECT-NAT up")
+    $C -o $W/blob.mac http://10.0.0.1/blob; cmp -s www/blob $W/blob.mac && ok "${MB} MB download with SRC-MAC,$mac,DIRECT intact" || bad "SRC-MAC download"
+    # (The flow's "perf:" line comes as the router sees it end: a while later here.)
+    for i in $(seq 1 60); do [ "$(console | grep -ac "DIRECT-NAT up")" -gt "$n0" ] && break; sleep 2; done
+    [ "$(console | grep -ac "DIRECT-NAT up")" -gt "$n0" ] && ok "SRC-MAC (the client's, first): by NAT from the SYN, not through the proxy" || bad "SRC-MAC: no DIRECT-NAT flow"
+    A -X PUT --data-binary @$W/cfg-mac0.yaml "$API/configs?save=false" > /dev/null     # (The rules before.)
 }
 if [ "$ONLY" = nat ]; then nat_tests; fi
 # Port roles (portdet.c, hw PortSwap): with E2E_SWAP=1 the simulator has PHY 0 on the WAN side; the
@@ -493,8 +516,9 @@ fi
 # Trojan: TLS 1.3 to sing-box with an RSA certificate chain (RSA-PSS CertificateVerify checked
 # on the CPU, records on the AES-GCM engine). The outbounds go in at run time, pinned to the
 # fingerprint of this run's certificate: PUT /configs?save=false (flash untouched).
-trojan_tests() {
-    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r t
+# trojan_config: put them in (203.0.113.36 tj, .37 tjsk, .38 tjbad, .39 tjpin); 1 if that failed.
+trojan_config() {
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r
     A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
     A $API/configs/raw > $W/cfg-tj0.yaml
     python3 - $W/cfg-tj0.yaml "$TJFP" > $W/cfg-tj.yaml <<'PY'
@@ -512,7 +536,12 @@ assert a == b == 1
 sys.stdout.write(s)
 PY
     r=$(A -X PUT --data-binary @$W/cfg-tj.yaml "$API/configs?save=false")
-    echo "$r" | grep -q '"saved":false' && ok "trojan outbounds added at run time (PUT /configs?save=false)" || { bad "trojan config: $r"; return; }
+    echo "$r" | grep -q '"saved":false' && ok "trojan outbounds added at run time (PUT /configs?save=false)" || { bad "trojan config: $r"; return 1; }
+}
+trojan_tests() {
+    local API="http://192.168.10.1:9090" AUTH="Authorization: Bearer i9-api-secret" r t
+    A() { curl -s --connect-timeout 120 -m 600 -H "$AUTH" "$@"; }
+    trojan_config || return
     t=$($C -w ' %{time_total}' http://203.0.113.36/hello.txt -H "Host: 10.0.0.1" | tr -d '\n')
     [ "${t% *}" = hello ] && ok "TCP via Trojan (TLS 1.3, RSA-2048 PSS CertificateVerify, fingerprint pin) -> Python / OpenSSL server (${t#* } s real time)" || bad "trojan: '$t'"
     $C -o $W/blob.tj http://203.0.113.36/blob -H "Host: 10.0.0.1"; cmp -s www/blob $W/blob.tj && ok "${MB} MB download through Trojan intact" || bad "trojan download"
@@ -651,11 +680,16 @@ PY
 if [ "$ONLY" = loss ]; then loss_tests; fi
 # Throughput only (E2E_ONLY=perf): the transfers one after the other; with a profiling build, each
 # waits for the profile dump of the previous one (printed after its "perf:" line).
+PH=0    # "phase:" lines seen (profiling builds: one per transfer, the end of its dump)
 settle() {
-    if console | grep -aq "^phase:"; then
-        n=$(console | grep -ac "^phase:")
-        for i in $(seq 1 150); do [ "$(console | grep -ac "^phase:")" -gt "$n" ] && break; sleep 2; done
+    # Profiling builds dump the transfer's profile after it, in the main loop: minutes of real time
+    # here (the next transfer's SYNs went unanswered past curl's connect timeout: wait for it).
+    local t0=$(date +%s) i=0 n=$PH
+    if [ -n "${E2E_PROFILE:-}" ]; then
+        for i in $(seq 1 450); do n=$(console | grep -ac "phase:"); [ "$n" -gt "$PH" ] && break; sleep 2; done
+        PH=$n
     else sleep 5; fi
+    echo "    (settle: $(( $(date +%s) - t0 )) s$([ "$i" = 450 ] && echo ", gave up waiting for the dump"))"
 }
 if [ "$ONLY" = perf ]; then
     for t in "20 vm1" "25 vmaes" "10 ss1" "24 ssaes" "33 vl" "34 vlcc"; do
@@ -664,14 +698,23 @@ if [ "$ONLY" = perf ]; then
         cmp -s www/blob $W/blob.$2 && ok "${MB} MB download through $2 intact (${t} s real time)" || bad "$2 download"
         settle
     done
-    r=$($C -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1")
-    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ss1 (md5 verified)" || bad "ss1 upload: '$r'"
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.10/upload -H "Host: 10.0.0.1"); rc=$?
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ss1 (md5 verified)" || bad "ss1 upload: '$r' (curl exit $rc)"
     settle
-    r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1")
-    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ssaes (md5 verified)" || bad "ssaes upload: '$r'"
+    r=$($C -X POST --data-binary @www/blob http://203.0.113.24/upload -H "Host: 10.0.0.1"); rc=$?
+    [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through ssaes (md5 verified)" || bad "ssaes upload: '$r' (curl exit $rc)"
     settle
     $C -o $W/blob.direct http://10.0.0.1/blob; cmp -s www/blob $W/blob.direct && ok "${MB} MB download DIRECT intact" || bad "direct download"
     settle
+    # Trojan (TLS 1.3, AES-GCM records) to sing-box: Go's TLS cuts the records as real servers do.
+    if trojan_config; then
+        t=$($C -w '%{time_total}' -o $W/blob.tjsk http://203.0.113.37/blob -H "Host: 10.0.0.1")
+        cmp -s www/blob $W/blob.tjsk && ok "${MB} MB download through tjsk intact (${t} s real time)" || bad "tjsk download"
+        settle
+        r=$($C -X POST --data-binary @www/blob http://203.0.113.37/upload -H "Host: 10.0.0.1"); rc=$?
+        [ "$r" = "$(md5sum < www/blob | cut -d' ' -f1)" ] && ok "${MB} MB upload through tjsk (md5 verified)" || bad "tjsk upload: '$r' (curl exit $rc)"
+        settle
+    fi
     nat_tests
     settle
 fi
@@ -761,13 +804,14 @@ r=$(A $API/proxies/AUTO/delay); echo "$r" | grep -q '"delay":[1-9]' && ok "API: 
 r=$(A $API/proxies/vl/delay); echo "$r" | grep -q '"delay":[1-9]' && ok "API: /proxies/vl/delay $r (health check through VLESS + REALITY, group VLG)" || bad "vless delay api: $r"
 r=$($C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1"); [ "$r" = hello ] && ok "before reload: 203.0.113.42 -> MATCH ss1" || bad "pre-reload: '$r'"
 A $API/configs/raw > $W/cfg.yaml
+G=$(A $API/configs | sed -n 's/.*"generation":\([0-9]*\).*/\1/p')   # (Earlier tests may have replaced it already.)
 sed 's/^rules:$/rules:\n  - IP-CIDR,203.0.113.42\/32,REJECT/' $W/cfg.yaml > $W/cfg2.yaml
 r=$(A -X PUT --data-binary @$W/cfg2.yaml $API/configs); echo "    PUT /configs -> $r"
 echo "$r" | grep -q '"saved":true' && ok "configuration replaced through the API and written to SPI flash (erase + program + verify)" || bad "reload: $r"
 $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" > /dev/null && bad "new rule not applied" || ok "new rule applies to new connections right away"
-r=$(A $API/configs); echo "$r" | grep -q '"generation":2' && ok "API: configuration generation 2" || bad "configs: $r"
+r=$(A $API/configs); echo "$r" | grep -q "\"generation\":$((G + 1))," && ok "API: configuration generation $G -> $((G + 1))" || bad "configs (generation $G before): $r"
 r=$(A -X PUT --data-binary @$W/cfg.yaml "$API/configs?save=false"); echo "    PUT /configs?save=false -> $r"
-echo "$r" | grep -q '"generation":3.*"saved":false' && $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" | grep -q hello \
+echo "$r" | grep -q "\"generation\":$((G + 2)),.*\"saved\":false" && $C http://203.0.113.42/hello.txt -H "Host: 10.0.0.1" | grep -q hello \
     && ok "configuration tried without saving (?save=false): installed, flash untouched" || bad "save=false: $r"
 r=$(A -o /dev/null -w '%{http_code}' -X DELETE $API/connections); [ "$r" = 204 ] && ok "API: close all connections" || bad "delete connections: $r"
 trojan_tests

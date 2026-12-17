@@ -65,9 +65,10 @@ static int run(int op, int d, int a, int b, uint32_t e) {
     rsa_exp_write(e);
     rsa_start_write(1);
     int more = pc_aead_busy_hook != NULL, first = 1;
-    uint32_t st;
+    uint32_t st, t0 = pc_cycles();
     while ((st = rsa_status_read()) & 1)
         if (more) { more = pc_aead_busy_hook(first); first = 0; }
+    pc_aead_wait_cycles += pc_cycles() - t0; pc_aead_waits++;   /* (With the AEAD waits.) */
     return (int)(st >> 1) & 7;
 }
 

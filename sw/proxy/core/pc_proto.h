@@ -107,6 +107,8 @@ struct pc_proto {
 /* Idle-time work of the VLESS plug-in: one X25519 key pair (and REALITY key) ahead for the server
  * used last, so a new connection needs one scalar multiplication instead of three. 1: did work. */
 int pc_vless_prepare(void);
+/* The same for Trojan: key pairs X25519(eph, 9) for its ClientHellos (once one is configured). */
+int pc_trojan_prepare(void);
 /* Statistics: VLESS Vision connections whose upstream [0] / downstream [1] went direct (raw). */
 extern uint32_t pc_vless_direct[2];
 /* Trojan: the last failure (diagnostics); counters: handshakes, chains verified, chains from the cache. */

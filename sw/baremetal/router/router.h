@@ -2,6 +2,7 @@
 #ifndef ROUTER_H
 #define ROUTER_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "lwip/netif.h"
 #include "pc_config.h"
@@ -14,6 +15,9 @@ void     i9_prof_mark(void);      /* PROFILE builds: start of a transfer's profi
 
 void dhcpd_start(struct netif *lan, uint32_t first_ip_host, uint32_t count, uint32_t lease_secs);
 void dhcpd_stats(void);
+size_t dhcpd_json(char *out, size_t cap);             /* GET /dhcp: the leases. */
+/* The MAC of a LAN address (network order): the ARP table's, else its lease's; NULL if unknown. */
+const uint8_t *i9_lan_mac(uint32_t ip);
 
 /* Port roles (portdet.c): the upstream on either port (hw PortSwap crossbar). */
 void portdet_start(struct netif *lan, struct netif *wan, const ip4_addr_t *static_gw);

@@ -14,10 +14,13 @@
                      "proxy_as_group": {"<proxy>": "<router group>"},
                      "extra_proxies": {"<name>": {"line": "{name: <name>, type: vless, ...}",
                                                   "groups": ["<router group>", ...]}},
-                     "process": {"<app, e.g. ChatGPT.app>": ["DOMAIN-SUFFIX,<domain>", ...]}}:
+                     "process": {"<app, e.g. ChatGPT.app>": ["DOMAIN-SUFFIX,<domain>", ...]},
+                     "rules_first": ["DOMAIN-SUFFIX,<domain>,<router policy>", ...]}:
                     rules whose policy is that proxy itself use the router group instead (its
                     default choice being the proxy); extra_proxies are outbounds Surge cannot
-                    express (e.g. VLESS + REALITY), added to the router select groups named
+                    express (e.g. VLESS + REALITY), added to the router select groups named;
+                    rules_first: the router's own rules, before the profile's (exceptions to
+                    its broad lists, e.g. a site taken out of a DIRECT game list)
 
 Rules: the profile's [Rule] section in order. Consecutive RULE-SETs with the same (resolved)
 policy become one rule set of the database (their DOMAIN-KEYWORD entries become rules just before
@@ -47,6 +50,7 @@ CHECK_URL = "http://www.gstatic.com/generate_204"
 # groups not named there get "G-<hash>".
 ROUTER_GROUPS, PROXY_AS_GROUP = {}, {}
 PROCESS_DOMAINS = {}        # app -> its domain rules (keep.json "process")
+FIRST_RULES = []            # the router's own rules, first (keep.json "rules_first")
 PRIVATE = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4"]
 
 
@@ -99,6 +103,7 @@ def main(profile, groups_json, out, keep=None):
         PROXY_AS_GROUP.update(k.get("proxy_as_group", {}))
         extra_proxies = k.get("extra_proxies", {})
         PROCESS_DOMAINS.update(k.get("process", {}))
+        FIRST_RULES[:] = k.get("rules_first", [])
     groups = {g["name"]: g for g in json.load(open(groups_json))["groups"]}
     proxies = proxy_lines(profile)
     managed = sorted(glob.glob(os.path.join(os.path.dirname(profile), ".managed", "*.conf")))
@@ -185,7 +190,7 @@ def main(profile, groups_json, out, keep=None):
         return PROXY_AS_GROUP[t] if PROXY_AS_GROUP.get(t) in router_groups else t
 
     # Rules.
-    rules, sets, dropped, seen_urls = [], [], {}, set()
+    rules, sets, dropped, seen_urls = list(FIRST_RULES), [], {}, set()
     cn = []
     last_set = None                 # (index in rules) of the current run's RULE-SET line
     for raw in sections(profile).get("Rule", []):

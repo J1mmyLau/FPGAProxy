@@ -284,6 +284,24 @@ int pc_group_autoselect(pc_config_t *cfg, const uint16_t *delay,
 
 /* Rules ---------------------------------------------------------------------------------------- */
 
+/* aa:bb:cc:dd:ee:ff (or with '-'): 0 when good. */
+static int parse_mac(const char *s, uint8_t m[6]) {
+    for (int i = 0; i < 6; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++, s++) {
+            char c = *s;
+            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                    c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0) return -1;
+            v = v << 4 | d;
+        }
+        m[i] = (uint8_t)v;
+        if (i < 5 && *s != ':' && *s != '-') return -1;
+        if (i < 5) s++;
+    }
+    return *s ? -1 : 0;
+}
+
 static int add_rule(pstate_t *ps, char *s, const char **err) {
     pc_config_t *cfg = ps->cfg;
     char *f[5] = {0}; int nf = 0;
@@ -303,6 +321,12 @@ static int add_rule(pstate_t *ps, char *s, const char **err) {
         else if (!strcmp(f[0], "IP-CIDR") || !strcmp(f[0], "SRC-IP-CIDR")) {
             r.type = f[0][0] == 'S' ? PC_RULE_SRCIP : PC_RULE_IPCIDR;
             if (parse_cidr(v, &r.a, &r.plen)) { *err = "bad IP-CIDR"; return -1; }
+        } else if (!strcmp(f[0], "SRC-MAC")) {
+            uint8_t m[6];
+            if (parse_mac(v, m)) { *err = "bad SRC-MAC (aa:bb:cc:dd:ee:ff)"; return -1; }
+            r.type = PC_RULE_SRCMAC; lower(v);
+            r.a = (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+            r.b = (uint32_t)m[4] << 8 | m[5];
         } else if (!strcmp(f[0], "DST-PORT")) {
             char *dash = strchr(v, '-');
             r.type = PC_RULE_DSTPORT;
@@ -371,6 +395,7 @@ static int build_indexes(pc_config_t *c) {
     uint32_t ne = 0, ns = 0, ni = 0, nl = 0;
     c->match_rule = INT_MAX;
     c->first_domain_rule = INT_MAX;
+    c->n_srcmac = 0;
     for (int i = 0; i < c->n_rules; i++) {
         uint8_t t = c->rules[i].type;
         if (c->first_domain_rule == INT_MAX && (t == PC_RULE_DOMAIN || t == PC_RULE_SUFFIX ||
@@ -381,6 +406,7 @@ static int build_indexes(pc_config_t *c) {
         else if (t == PC_RULE_IPCIDR) ni++;
         else if (t == PC_RULE_MATCH) { if (c->match_rule == INT_MAX) c->match_rule = i; }
         else nl++;
+        if (t == PC_RULE_SRCMAC) c->n_srcmac++;
     }
     uint32_t es = pow2_at_least(2 * ne), ss = pow2_at_least(2 * ns), is = pow2_at_least(2 * ni);
     c->exact_mask = es - 1; c->suffix_mask = ss - 1; c->ip_mask = is - 1;
@@ -609,6 +635,9 @@ int pc_route(const pc_config_t *cfg, const pc_match_t *m, int *rule) {
         switch (r->type) {
         case PC_RULE_KEYWORD: hit = d[0] && strstr(d, cfg->pool + r->str); break;
         case PC_RULE_SRCIP:   hit = (m->src_ip & (r->plen ? ~0u << (32 - r->plen) : 0)) == r->a; break;
+        case PC_RULE_SRCMAC:  hit = m->src_mac && r->a == ((uint32_t)m->src_mac[0] << 24 | (uint32_t)m->src_mac[1] << 16 |
+                                    (uint32_t)m->src_mac[2] << 8 | m->src_mac[3]) &&
+                                    r->b == ((uint32_t)m->src_mac[4] << 8 | m->src_mac[5]); break;
         case PC_RULE_DSTPORT: hit = m->dst_port >= r->a && m->dst_port <= r->b; break;
         case PC_RULE_NETWORK: hit = m->udp == r->a; break;
         case PC_RULE_GEOIP:   hit = pc_ruledb_match_ip((int)r->a, m->dst_ip); break;

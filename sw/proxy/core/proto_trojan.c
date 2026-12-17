@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
     uint8_t  eph[32];
     uint8_t  hl, got, key_e_len;         /* Hash length (0: suite not known yet); messages seen. */
+    uint8_t  waiting;                    /* ClientHello made, X25519 with the server's share to come. */
     uint16_t ch_len, key_n_len;
     uint32_t msg_len, msg_cap;
     pc_sha256_t t256;
@@ -146,6 +147,8 @@ static int is_ipv4(const char *s) {
     return dots == 3;
 }
 
+static int prep_on, hs_waiting;          /* (Key pairs prepared ahead: below.) */
+
 static int tj_configure(pc_outbound_t *ob, const char *key, const char *val, const char **msg) {
     tj_cfg_t *c = ob->cfg;
     if (!c) {
@@ -155,6 +158,7 @@ static int tj_configure(pc_outbound_t *ob, const char *key, const char *val, con
     }
     if (!key) {
         if (!c->have_pw) { *msg = "trojan: password is required"; return -1; }
+        prep_on = 1;
         if (!c->sni[0]) {
             if (strlen(ob->server) >= sizeof(c->sni)) { *msg = "trojan: server name too long"; return -1; }
             strcpy(c->sni, ob->server);
@@ -196,14 +200,56 @@ static int tj_configure(pc_outbound_t *ob, const char *key, const char *val, con
     return 0;
 }
 
+/* Prepared key pairs X25519(eph, 9) (once a Trojan outbound is configured), made on the engine
+ * from the main loop as VLESS's: a ClientHello then needs no scalar multiplication (~2.5 ms, which
+ * held up the loop and the connection). The engine is free for whichever plug-in starts first: a
+ * start fails while the other's runs, so each polls only what it started. ----------------------- */
+
+#define PREP_N 4
+static struct { uint8_t eph[32], pub[32]; } prep[PREP_N];
+static uint8_t prep_eph[32];
+static int prep_n, prep_step, prep_eph_set;
+
+int pc_trojan_prepare(void) {
+    static const uint8_t nine[32] = {9};
+    if (!pc_x25519_start || !prep_on) return 0;
+    if (prep_step) {
+        uint8_t r[32];
+        int st = pc_x25519_poll(r);
+        if (!st) return 0;                                        /* (Running.) */
+        if (st > 0 && prep_n < PREP_N) {
+            memcpy(prep[prep_n].eph, prep_eph, 32); memcpy(prep[prep_n].pub, r, 32); prep_n++;
+        }
+        memset(prep_eph, 0, 32); memset(r, 0, 32); prep_step = prep_eph_set = 0;
+        return 1;
+    }
+    /* Not while a handshake waits for the server's share: its X25519 would wait for this one. */
+    if (prep_n == PREP_N || hs_waiting) return 0;
+    if (!prep_eph_set) { pc_random(prep_eph, 32); prep_eph_set = 1; }   /* (Kept while busy.) */
+    if (pc_x25519_start(prep_eph, nine) != 0) return 0;                /* (VLESS's running.) */
+    prep_step = 1;
+    return 1;
+}
+
+static void take_keypair(uint8_t eph[32], uint8_t pub[32]) {
+    if (prep_n) {
+        prep_n--;
+        memcpy(eph, prep[prep_n].eph, 32); memcpy(pub, prep[prep_n].pub, 32);
+        memset(&prep[prep_n], 0, sizeof(prep[0]));
+        return;
+    }
+    pc_random(eph, 32);
+    pc_x25519_base(pub, eph);
+}
+
 /* ClientHello: TLS 1.3 only, X25519, RSA signature algorithms (the only keys checked). ------------- */
 
 static void build_ch(tj_sess_t *s, tj_hs_t *h) {
     static const uint16_t sigalgs[6] = { 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601 };
     const tj_cfg_t *c = s->cfg;
     uint8_t pub[32];
-    pc_random(h->eph, 32);
-    pc_x25519_base(pub, h->eph);
+    take_keypair(h->eph, pub);
+    h->waiting = 1; hs_waiting++;
     uint8_t *r = h->ch, *o = r + 9, *el;
     o = p16(o, 0x0303);
     pc_random(o, 32); o += 32;
@@ -273,6 +319,7 @@ static int server_hello(tj_sess_t *s, const uint8_t *b, size_t n) {
     uint8_t shared[32], th[48], salt[48], sec[48];
     pc_x25519(shared, h->eph, key);
     memset(h->eph, 0, 32);
+    if (h->waiting) { h->waiting = 0; hs_waiting--; }
     early_derived(hl, salt);
     hmac(hl, salt, (size_t)hl, shared, 32, sec);                      /* HKDF-Extract */
     memset(shared, 0, sizeof(shared));
@@ -460,6 +507,7 @@ static int hs_bytes(tj_sess_t *s, const uint8_t *p, size_t n) {
 
 static void hs_free(tj_sess_t *s) {
     if (!s->hs) return;
+    if (s->hs->waiting) hs_waiting--;
     if (s->hs->msg) pc_free(s->hs->msg);
     memset(s->hs, 0, offsetof(tj_hs_t, key_n));          /* (Keys.) */
     pc_free(s->hs);

@@ -234,18 +234,35 @@ size_t pc_heap_used(void);
 uint32_t pc_cycles(void);
 size_t pc_heap_used(void) { return heap_ptr ? (size_t)(heap_ptr - _heap_start) : 0; }
 
-/* Cycle counter: this VexRiscv configuration has no readable cycle/mcycle CSR (both trap), so use
- * the CLINT mtime, which counts sys_clk cycles (64-bit, memory mapped). */
+/* Cycle counter: the CLINT mtime, which counts sys_clk cycles (64-bit). VexiiRiscv reads it through
+ * the time / timeh CSRs (Zicntr: its LiteX wrapper wires them to the CLINT's counter, one cycle
+ * late): an instruction instead of a bus read, tens of cycles each, three per pc_cycles64(), which
+ * the receive path calls on every poll. The VexRiscv configuration has no readable counter CSRs
+ * (they trap): mtime memory mapped. */
 #include <generated/mem.h>
+#include <generated/soc.h>
 #define MTIME_LO (*(volatile uint32_t *)(CLINT_BASE + 0xbff8))
 #define MTIME_HI (*(volatile uint32_t *)(CLINT_BASE + 0xbffc))
 uint64_t pc_cycles64(void);
+#ifdef CONFIG_CPU_TYPE_VEXIIRISCV
+uint64_t pc_cycles64(void) {
+    uint32_t hi, lo, hi2;
+    do {
+        __asm__ volatile("csrr %0, timeh" : "=r"(hi));
+        __asm__ volatile("csrr %0, time" : "=r"(lo));
+        __asm__ volatile("csrr %0, timeh" : "=r"(hi2));
+    } while (hi != hi2);
+    return ((uint64_t)hi << 32) | lo;
+}
+uint32_t pc_cycles(void) { uint32_t lo; __asm__ volatile("csrr %0, time" : "=r"(lo)); return lo; }
+#else
 uint64_t pc_cycles64(void) {
     uint32_t hi, lo;
     do { hi = MTIME_HI; lo = MTIME_LO; } while (hi != MTIME_HI);
     return ((uint64_t)hi << 32) | lo;
 }
 uint32_t pc_cycles(void) { return MTIME_LO; }
+#endif
 
 /* ChaCha20 DRBG seeded from cycle-counter jitter (sufficient for salts/nonces in a demo; mix in
  * a hardware entropy source for production). */

@@ -1,0 +1,41 @@
+diff -ruN d/src/core/tcp.c e/src/core/tcp.c
+--- d/src/core/tcp.c	2026-12-16 21:10:11.405048663 +0800
++++ e/src/core/tcp.c	2026-12-16 21:10:11.649050277 +0800
+@@ -1082,7 +1082,13 @@
+   if ((rcv_wnd > TCP_WND_MAX(pcb)) || (rcv_wnd < pcb->rcv_wnd)) {
+     /* window got too big or tcpwnd_size_t overflow */
+     LWIP_DEBUGF(TCP_DEBUG, ("tcp_recved: window got too big or tcpwnd_size_t overflow\n"));
+-    pcb->rcv_wnd = TCP_WND_MAX(pcb);
++    /* (lwip-patches/0016: not below what it is. With rcv_wnd_max lowered (the application takes a
++       grown window back), clamping would move the right edge already announced back: the peer
++       may send up to it, and segments queued out of order up to it no longer fit once the hole
++       is filled. The window comes down as data arrives instead.) */
++    if (pcb->rcv_wnd < TCP_WND_MAX(pcb)) {
++      pcb->rcv_wnd = TCP_WND_MAX(pcb);
++    }
+   } else  {
+     pcb->rcv_wnd = rcv_wnd;
+   }
+diff -ruN d/src/core/tcp_in.c e/src/core/tcp_in.c
+--- d/src/core/tcp_in.c	2026-12-16 21:10:11.133046864 +0800
++++ e/src/core/tcp_in.c	2026-12-16 21:10:11.649050277 +0800
+@@ -2014,9 +2014,17 @@
+           struct tcp_seg *cseg = pcb->ooseq;
+           seqno = pcb->ooseq->tcphdr->seqno;
+ 
++          /* (lwip-patches/0016: queued beyond what the window allows now (the window moved back,
++             or the peer sent past it: only the queue's last segment is trimmed to the window as it
++             is added). Was an assertion (a reset of the router): the queue is dropped instead, the
++             peer sends it again.) */
++          if (pcb->rcv_wnd < TCP_TCPLEN(cseg)) {
++            LWIP_PLATFORM_DIAG(("tcp: out-of-order queue past the window (%lu > %lu): dropped\n",
++                                (unsigned long)TCP_TCPLEN(cseg), (unsigned long)pcb->rcv_wnd));
++            tcp_free_ooseq(pcb);
++            break;
++          }
+           pcb->rcv_nxt += TCP_TCPLEN(cseg);
+-          LWIP_ASSERT("tcp_receive: ooseq tcplen > rcv_wnd",
+-                      pcb->rcv_wnd >= TCP_TCPLEN(cseg));
+           pcb->rcv_wnd -= TCP_TCPLEN(cseg);
+ 
+           tcp_update_rcv_ann_wnd(pcb);

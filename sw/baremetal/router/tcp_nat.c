@@ -230,15 +230,17 @@ static void unlink_free(tnat_t *e) {
     n_flows--;
 }
 
-/* Route of a new connection, from what is known at its SYN: 1 when DIRECT whatever its name. */
-static int direct_by_nat(uint32_t cip, uint32_t dip, uint16_t dport) {
+/* Route of a new connection, from what is known at its SYN (cmac: the client's MAC): 1 when
+ * DIRECT whatever its name. (An address several names resolved to is as one without a name: by
+ * NAT when a rule before the domain rules decides, e.g. SRC-MAC / SRC-IP-CIDR of a device.) */
+static int direct_by_nat(uint32_t cip, uint32_t dip, uint16_t dport, const uint8_t *cmac) {
     cfg_gen_t *g = cfg_current();
     const pc_config_t *cfg = g->cfg;
     if (!cfg->fast_direct) return 0;
     int seen, rule;
     const char *name = i9_dns_name_sole(dip, &seen);
-    if (seen && !name) return 0;                     /* Several names: sniff it. */
-    pc_match_t mt = {name, lwip_ntohl(dip), lwip_ntohl(cip), lwip_ntohs(dport), 0};
+    (void)seen;
+    pc_match_t mt = {name, lwip_ntohl(dip), lwip_ntohl(cip), lwip_ntohs(dport), 0, cmac};
     if (pc_route(cfg, &mt, &rule) != PC_TARGET_DIRECT) return 0;
     if (name || cfg->mode_direct) return 1;
     /* No name: a domain rule before the matching one could still take it once sniffed. */
@@ -343,9 +345,9 @@ int tcp_nat_input(struct pbuf *p, struct netif *inp) {
             if (ip4_addr_isany_val(*wan_ip) || ip4_addr_eq(&dst, netif_ip4_addr(lan_if)) ||
                 ip4_addr_eq(&dst, wan_ip) || ip4_addr_ismulticast(&dst) || ip4_addr_isbroadcast(&dst, lan_if) ||
                 ip4_addr_net_eq(&dst, netif_ip4_addr(lan_if), netif_ip4_netmask(lan_if))) return 0;
-            if (!direct_by_nat(ih->src.addr, ih->dest.addr, th->dest)) return 0;
             /* The Ethernet header is still in front (struct eth_hdr starts with the ETH_PAD_SIZE pad). */
             const struct eth_hdr *eh = (const struct eth_hdr *)((const u8_t *)p->payload - SIZEOF_ETH_HDR);
+            if (!direct_by_nat(ih->src.addr, ih->dest.addr, th->dest, eh->src.addr)) return 0;
             e = create(ih->src.addr, th->src, ih->dest.addr, th->dest, eh->src.addr);
             if (!e) { n_fallback++; return 0; }                 /* Full: the proxy takes it. */
         }

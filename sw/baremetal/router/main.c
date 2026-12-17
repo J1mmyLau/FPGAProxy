@@ -450,8 +450,8 @@ void trap_dispatch(uint32_t cause, uint32_t epc, uint32_t tval, uint32_t ra);
 #ifdef I9_PROFILE
 #define PROF_PERIOD  2000                        /* Cycles between samples. */
 #define PROF_SHIFT   4                           /* 16-byte code buckets. */
-#define PROF_BUCKETS 16384                       /* 256 KB of code. */
-static uint32_t prof_hist[PROF_BUCKETS], prof_total;
+#define PROF_BUCKETS 32768                       /* 512 KB of code (samples past it: counted). */
+static uint32_t prof_hist[PROF_BUCKETS], prof_total, prof_out, prof_out_base;
 static volatile int prof_frozen;           /* Transfer over: no samples until its dump. */
 /* Callers (return address) of the samples taken in the leaf memory functions (memcpy & co). */
 void *pc_cpu_memcpy(void *dst, const void *src, size_t n);
@@ -486,7 +486,7 @@ void i9_prof_mark(void) {
     prof_frozen = 1;            /* Its own copying not sampled (callers take their start time after it). */
     memcpy(prof_base, prof_hist, sizeof(prof_base));
     memcpy(prof_ra_base, prof_ra, sizeof(prof_ra_base));
-    prof_base_total = prof_total;
+    prof_base_total = prof_total; prof_out_base = prof_out;
     memcpy(ph_base, ph_cyc, sizeof(ph_base));
     ph_loops_base = ph_loops;
     ph_frames_base[0] = ph_frames[0]; ph_frames_base[1] = ph_frames[1];
@@ -496,6 +496,9 @@ void i9_prof_mark(void) {
  * after a transfer: the e2e perf mode waits before starting the next one. */
 static void prof_dump(void) {
     printf("prof: %lu samples\n", (unsigned long)(prof_total - prof_base_total));
+    if (prof_out != prof_out_base)
+        printf("prof: %lu of them past the buckets (code beyond 0x%08lx)\n", (unsigned long)(prof_out - prof_out_base),
+               (unsigned long)MAIN_RAM_BASE + ((unsigned long)PROF_BUCKETS << PROF_SHIFT));
     int k = 0;
     for (uint32_t i = 0; i < PROF_BUCKETS; i++) {
         uint32_t d = prof_hist[i] - prof_base[i];
@@ -763,7 +766,7 @@ void trap_dispatch(uint32_t cause, uint32_t epc, uint32_t tval, uint32_t ra) {
     if (cause == 0x80000007) {                                  /* Machine timer interrupt. */
         uint32_t b = (epc - MAIN_RAM_BASE) >> PROF_SHIFT;
         if (!prof_frozen) {
-            if (b < PROF_BUCKETS) prof_hist[b]++;
+            if (b < PROF_BUCKETS) prof_hist[b]++; else prof_out++;
             prof_total++;
             uint32_t lp = i9_rx_last[1];
             if (lp && (uint32_t)pc_cycles64() - lp > CONFIG_CLOCK_FREQUENCY / 333) {
@@ -998,6 +1001,9 @@ int main(void) {
 #endif
 #ifndef PC_NO_VLESS
         pc_vless_prepare();         /* (VLESS key pairs ahead on the X25519 engine: a status read.) */
+#endif
+#ifndef PC_NO_TROJAN
+        pc_trojan_prepare();        /* (Trojan's: the engine is free for one of them at a time.) */
 #endif
         thermal_idle();
 #ifdef CSR_ETHPHY_MDIO_W_ADDR

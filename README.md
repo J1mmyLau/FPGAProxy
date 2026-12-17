@@ -252,7 +252,9 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
   * 到限值后 CPU 按 50% 占空（WFI 睡眠）；
   * 超过限值 5 °C 时降到 20%，并带 5 °C 迟滞；
   * 硬件 NAT 快路径不受影响。
-* LAN：192.168.10.1/24，DHCP 服务（.100–.199），DNS 中继（发往任意地址的 53 端口也会被劫持并以原地址应答）。
+* LAN：192.168.10.1/24，DHCP 服务（.100–.199，租期 12 h，到期回收；同一 MAC 总拿到同一个地址：先按它要的、
+  再按 MAC 哈希选槽，所以重启后设备一般还是原来的地址；处理 DECLINE / RELEASE，`GET /dhcp` 列出租约），
+  DNS 中继（发往任意地址的 53 端口也会被劫持并以原地址应答）。
 * WAN：DHCP 客户端，或配置里写静态地址。
 * **指示灯**（`main.c` `led_tick`，每 100 ms）：
   * 核心板绿灯 D2：心跳（1 Hz，固件在跑）；
@@ -376,6 +378,7 @@ rules:
    curl -H "$H" http://192.168.10.1:9090/version                         # 运行时长、空闲堆、看门狗记录、各引擎自检
    curl -H "$H" -X POST http://192.168.10.1:9090/restart                 # 重启（BIOS 重新从 Flash 载入固件）
    curl -H "$H" http://192.168.10.1:9090/debug/console                   # 控制台输出（带时间戳：开机 32 KB + 最近 192 KB）
+   curl -H "$H" http://192.168.10.1:9090/dhcp                            # DHCP 租约：地址、MAC、主机名、剩余秒数
    ```
 
    **看门狗**：固件出异常（TRAP）立即复位；主循环 8 秒没有走（死锁、等一个不结束的引擎）由定时器中断
@@ -436,9 +439,14 @@ rules:
 
 规则按 mihomo 语义"第一条命中"，但不再逐条比较：精确域名、域名后缀、IP-CIDR 前缀分别建哈希索引，
 匹配代价与规则条数无关（主机上 5 万条规则加载 37 ms、每次匹配 0.4 µs）。支持 `DOMAIN`、
-`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`DST-PORT`、`NETWORK`、`GEOIP`、
+`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`SRC-MAC`、`DST-PORT`、`NETWORK`、`GEOIP`、
 `GEOSITE`、`RULE-SET`、`MATCH`，以及 `select` / `url-test` / `fallback` 型 `proxy-groups`（load-balance、relay
 按 select 处理）；不认识的规则（AND/OR、PROCESS-NAME…）跳过并计数。
+
+`SRC-MAC,aa:bb:cc:dd:ee:ff,DIRECT`（`-` 分隔也行）按设备的 MAC 分流，比 `SRC-IP-CIDR` 稳：地址变了也认得。
+放在域名规则前面时，这台设备的 TCP 在 SYN 时就交给 NAT 直连，不经过代理。MAC 取自 ARP 表，没有时取
+DHCP 租约；路由器后面的设备看到的是路由器的 MAC（家里的路由器要设成 AP / 桥接模式）。设备的 MAC 用
+`GET /dhcp` 查。
 
 内联规则放在内存里；大规则集（国家 IP 段、GEOSITE、rule-providers 的列表）放在 **SPI Flash** 里原地查找，
 不占内存、不占 FPGA 逻辑：板上 16 MB Flash 只用了约 2.3 MB，0x800000 起 7 MB 给规则数据库。

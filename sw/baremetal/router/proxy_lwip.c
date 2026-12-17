@@ -46,7 +46,9 @@
 #define PERIOD_MS     50
 #define WND_MAX       (2 * 1024 * 1024)  /* A connection's receive window / send buffer, at most. */
 #define WND_BUDGET    (3 * 1024 * 1024)  /* Their growth above the defaults, all connections. */
+#ifndef WND_IDLE_MS
 #define WND_IDLE_MS   2000               /* Idle this long: back to the defaults. */
+#endif
 #define RTT_MIN       (CONFIG_CLOCK_FREQUENCY / 10000)   /* 100 us */
 /* Segmentation offload: connections whose MSS is the Ethernet one send segments of GSO_MSS, cut
  * into frames by the MAC driver (netif_ethdma.c): lwIP's per-segment work once per 11 frames. */
@@ -109,6 +111,7 @@ static uint32_t n_err_c[3], n_err_r[3], n_codec, n_idle;
 static inline int err_class(err_t e) { return e == ERR_RST ? 0 : e == ERR_ABRT ? 1 : 2; }
 static uint32_t kill_pending;
 static uint32_t wnd_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
+static uint32_t n_wnd_back, n_wnd_back_ooseq;           /* Taken back idle (with segments out of order). */
 static uint64_t bytes_up, bytes_down;
 #if LWIP_TCP_SACK_RECOVERY && TCP_TLP
 #define TLP_COUNT tcp_stat_tlp
@@ -774,10 +777,15 @@ static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog)
 /* Idle: the grown window / send buffer go back to the budget. */
 static void wnd_idle(pconn_t *pc) {
     struct tcp_pcb *r = pc->r;
+    /* Only the limit comes down: rcv_wnd is not cut, the right edge already announced stays (TCP
+     * must not move it back: the server may send up to it, and segments queued out of order up to
+     * it no longer fit once a hole is filled: lwIP's "ooseq tcplen > rcv_wnd" assertion, watchdog
+     * resets on the board, 12-16). The window comes down as data arrives: tcp_recved() no longer
+     * gives back more than rcv_wnd_max, nor takes away (lwip-patches/0016). */
     if (r && pc->r_wmax > TCP_WND) {
+        n_wnd_back++; n_wnd_back_ooseq += r->ooseq != NULL;
         wnd_extra -= pc->r_wmax - TCP_WND;
         pc->r_wmax = TCP_WND; r->rcv_wnd_max = TCP_WND;
-        if (r->rcv_wnd > TCP_WND) r->rcv_wnd = TCP_WND;
     }
     if (r && pc->s_extra && !r->unsent && !r->unacked && r->snd_buf >= pc->s_extra) {
         r->snd_buf -= pc->s_extra;
@@ -847,8 +855,9 @@ static void start_remote(pconn_t *pc) {
     int chained = 0;
     if (pc->via) pc->target = (int8_t)pc_target_outbound(cfg, pc->via - 1);
     else {
-        pc_match_t mt = {name, lwip_ntohl(pc->odst.addr), pc->c ? lwip_ntohl(ip_2_ip4(&pc->c->remote_ip)->addr) : 0,
-                         pc->oport, 0};
+        uint32_t cip = pc->c ? ip_2_ip4(&pc->c->remote_ip)->addr : 0;
+        pc_match_t mt = {name, lwip_ntohl(pc->odst.addr), lwip_ntohl(cip), pc->oport, 0,
+                         cip && cfg->n_srcmac ? i9_lan_mac(cip) : NULL};
         pc->target = (int8_t)pc_route(cfg, &mt, NULL);
     }
     if (pc->target == PC_TARGET_REJECT) { n_rejected++; conn_kill(pc, 1); return; }
@@ -1155,8 +1164,10 @@ void proxy_stats(void) {
         (unsigned long)(aead_st_ks_read() / 1000), (unsigned long)(aead_st_out_read() / 1000),
         (unsigned long)(aead_st_mac_read() / 1000), (unsigned long)(aead_st_drain_read() / 1000));
 #endif
-    printf("proxy windows: %lu receive window and %lu send buffer increases, %lu KB above the defaults now\n",
-        (unsigned long)n_wnd_grow, (unsigned long)n_sbuf_grow, (unsigned long)(wnd_extra >> 10));
+    printf("proxy windows: %lu receive window and %lu send buffer increases, %lu KB above the defaults now; "
+        "%lu windows taken back idle (%lu with segments out of order)\n",
+        (unsigned long)n_wnd_grow, (unsigned long)n_sbuf_grow, (unsigned long)(wnd_extra >> 10),
+        (unsigned long)n_wnd_back, (unsigned long)n_wnd_back_ooseq);
     printf("proxy ends: client rst %lu abort %lu other %lu, remote rst %lu abort %lu other %lu, codec %lu, idle %lu\n",
         (unsigned long)n_err_c[0], (unsigned long)n_err_c[1], (unsigned long)n_err_c[2],
         (unsigned long)n_err_r[0], (unsigned long)n_err_r[1], (unsigned long)n_err_r[2],

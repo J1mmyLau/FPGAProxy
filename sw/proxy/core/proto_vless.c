@@ -307,7 +307,7 @@ static int vl_configure(pc_outbound_t *ob, const char *key, const char *val, con
 #define PREP_N 4
 typedef struct { uint8_t server[32], eph[32], pub[32], shared[32]; } prep_t;
 static prep_t prep[PREP_N], cur;                 /* cur: the one being made (cur_step 1: pub, 2: shared). */
-static int prep_n, cur_step;
+static int prep_n, cur_step, cur_eph;     /* cur_eph: cur.eph drawn (kept while the engine is busy). */
 static uint8_t last_server[32], last_valid;
 
 static void keypair(const uint8_t server[32], uint8_t eph[32], uint8_t pub[32], uint8_t shared[32]) {
@@ -332,14 +332,15 @@ int pc_vless_prepare(void) {
         } else {
             memcpy(cur.shared, r, 32);
             if (prep_n < PREP_N && !memcmp(cur.server, last_server, 32)) prep[prep_n++] = cur;
-            memset(&cur, 0, sizeof(cur)); cur_step = 0;
+            memset(&cur, 0, sizeof(cur)); cur_step = cur_eph = 0;
         }
         return 1;
     }
     if (prep_n == PREP_N) return 0;
     memcpy(cur.server, last_server, 32);
-    pc_random(cur.eph, 32);
-    if (pc_x25519_start(cur.eph, nine) == 0) cur_step = 1;
+    if (!cur_eph) { pc_random(cur.eph, 32); cur_eph = 1; }
+    if (pc_x25519_start(cur.eph, nine) != 0) return 0;          /* (Busy: Trojan's key pair.) */
+    cur_step = 1;
     return 1;
 }
 

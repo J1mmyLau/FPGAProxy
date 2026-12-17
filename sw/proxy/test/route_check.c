@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     while (scanf("%299s %63s", a, b) == 2) {
         struct in_addr ia; uint32_t ip = 0;
         if (strcmp(b, "-") && inet_aton(b, &ia)) ip = ntohl(ia.s_addr);
-        pc_match_t m = {strcmp(a, "-") ? a : NULL, ip, 0xc0a80a64, 443, 0};
+        pc_match_t m = {strcmp(a, "-") ? a : NULL, ip, 0xc0a80a64, 443, 0, NULL};
         int rule; int t = pc_route(c, &m, &rule);
         printf("%s %s %s %s\n", a, b, rule >= 0 ? pc_target_name(c, c->rules[rule].target) : "(none)",
                pc_target_name(c, t));

@@ -28,6 +28,8 @@ TOP = int(sys.argv[4]) if len(sys.argv) > 4 else 30
 
 
 def func(a):
+    if a == 0xffffffff:
+        return "<beyond the buckets>"
     k = bisect.bisect_right(addrs, a) - 1
     return syms[k][1] if k >= 0 else "?"
 
@@ -56,6 +58,8 @@ def parse(i):
         elif l.startswith("phase:"):
             phase = l
             break
+        elif l.endswith("past the buckets") or " past the buckets " in l:
+            rows.append((0xffffffff, int(l.split()[1])))     # (Shown as "?": code beyond the buckets.)
         elif l.startswith("prof:"):
             break
         elif buckets or rows:

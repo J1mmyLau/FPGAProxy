@@ -215,9 +215,12 @@ static int rx_csum_ok(const uint8_t *f, uint32_t len, uint32_t hwsum) {
     const uint8_t *l4 = ip + ihl;
     uint32_t l4len = tot - ihl;
     if (proto == IP_PROTO_UDP && l4len >= 8 && l4[6] == 0 && l4[7] == 0) return 1;  /* No sum. */
-    /* Hardware sum covers bytes 14.. (IP header, which sums to 0 when valid, + L4) unless the
-     * frame has Ethernet padding (short frames): then sum the L4 bytes here. */
-    uint32_t s = (14 + tot == len) ? hwsum : lwip_standard_chksum(l4, (int)l4len);
+    /* Hardware sum covers bytes 14.. to the frame's end: the IP header (which sums to 0 when valid)
+     * and L4, and Ethernet padding if any (short frames: 60-byte pure ACKs), which adds nothing
+     * when zeros, as it should be; else sum the L4 bytes here. */
+    uint32_t s = hwsum;
+    for (const uint8_t *q = f + 14 + tot, *e = f + len; q < e; q++)
+        if (*q) { s = lwip_standard_chksum(l4, (int)l4len); break; }
     return fold(s + pseudo_sum(ip, proto, l4len)) == 0xffff;
 }
 
@@ -242,7 +245,9 @@ static void deliver(struct netif *netif, ethdma_t *m, struct pbuf *p) {
 }
 
 static inline uint32_t rd32be(const uint8_t *b) { return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
-static inline uint32_t rd32(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
+/* (IP addresses, ports: received frames' IP and TCP headers are 4-byte aligned, as pseudo_sum()
+ * takes them: buffer + 2-byte pad + 14; one load instead of four byte loads through the stack.) */
+static inline uint32_t rd32(const uint8_t *b) { uint32_t v; memcpy(&v, __builtin_assume_aligned(b, 4), 4); return v; }
 
 /* Hand the gathered run to lwIP: one frame, or the frames chained as one segment (IP length,
  * header checksum, ACK / window / PSH of the last frame). */
@@ -270,6 +275,26 @@ static void gro_flush(struct netif *netif, ethdma_t *m) {
     g->n = 0;
     g->kind = G_NONE;
     deliver(netif, m, h);
+}
+
+/* A pure ACK that the run of ACKs takes in place of its frame (as gro_input() would, before a
+ * pbuf is made for it): its headers copied over the run's frame, its buffer given back at once
+ * (a pbuf neither made nor freed, for most of the ACKs a downloading client sends). 1: taken. */
+static int gro_ack_take(ethdma_t *m, const uint8_t *f, uint32_t len) {
+    gro_t *g = &m->gro;
+    if (g->kind != G_ACK || !g->n) return 0;
+    const uint8_t *ip = f + 14, *th = ip + 20;
+    if (len < 54 || f[12] != 0x08 || f[13] != 0x00 || ip[0] != 0x45 || (ip[6] & 0x3f) || ip[7] ||
+        ip[9] != IP_PROTO_TCP || ip[2] || ip[3] != 40 || th[12] != 0x50 || th[13] != 0x10)
+        return 0;
+    uint32_t ack = rd32be(th + 8);
+    if (rd32(ip + 12) != g->saddr || rd32(ip + 16) != g->daddr || rd32(th) != g->ports ||
+        rd32be(th + 4) != g->next_seq || (int32_t)(ack - g->ack) <= 0)
+        return 0;
+    memcpy((uint8_t *)g->seg[0]->payload + ETH_PAD_SIZE, f, 54);   /* (Same IP length: 40.) */
+    g->ack = ack;
+    m->gro_acks++;
+    return 1;
 }
 
 /* Deliver a received frame (f: frame in p at ETH_PAD_SIZE, len bytes), through the run. */
@@ -347,6 +372,7 @@ static int rx_poll(struct netif *netif, ethdma_t *m, int budget, uint32_t t0, ui
 #endif
         if (err || len < 14 || len > 1518) { m->sw_drops++; give(m, idx); continue; }
         if (!rx_csum_ok(buf + ETH_PAD_SIZE, len, hwsum)) { m->csum_errors++; give(m, idx); continue; }
+        if (gro_ack_take(m, buf + ETH_PAD_SIZE, len)) { m->rx_frames++; give(m, idx); continue; }
         struct pbuf *p;
         if (m->g_tail - m->g_head < m->low_water) {
             p = pbuf_alloc(PBUF_RAW, (u16_t)(len + ETH_PAD_SIZE), PBUF_POOL);

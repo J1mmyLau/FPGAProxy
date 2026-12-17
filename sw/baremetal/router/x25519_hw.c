@@ -81,17 +81,24 @@ static void engine_read(uint8_t out[32]) {
 static int a_state;
 static uint8_t a_out[32];
 
+/* Up to ~2.6 ms: received frames are staged meanwhile (and input to running relays processed), as
+ * during long AEAD commands; the hook never starts a scalar multiplication. Counted with the AEAD
+ * engine waits (its statistics split them: frames taken, output sent, polling in vain). */
+static void engine_wait(void) {
+    int more = pc_aead_busy_hook != NULL, first = 1;
+    uint32_t t0 = pc_cycles();
+    while (x25519_busy_read())
+        if (more) { more = pc_aead_busy_hook(first); first = 0; }
+    pc_aead_wait_cycles += pc_cycles() - t0; pc_aead_waits++;
+}
+
 static int x25519_engine(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
-    if (a_state == 1) {                        /* (At most ~2.6 ms.) */
-        while (x25519_busy_read()) ;
+    if (a_state == 1) {                        /* (A key pair being prepared: finished first.) */
+        engine_wait();
         engine_read(a_out); a_state = 2;
     }
     engine_load(scalar, point);
-    /* ~2.6 ms: received frames are staged meanwhile (and input to running relays processed), as
-     * during long AEAD commands; the hook never starts another scalar multiplication. */
-    int more = pc_aead_busy_hook != NULL, first = 1;
-    while (x25519_busy_read())
-        if (more) { more = pc_aead_busy_hook(first); first = 0; }
+    engine_wait();
     engine_read(out);
     return 0;
 }

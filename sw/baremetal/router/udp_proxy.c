@@ -267,7 +267,8 @@ static void from_lan(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_ad
     if (ip4_addr_ismulticast(&dst) || ip4_addr_isbroadcast(&dst, lan_if)) { n_linklocal++; pbuf_free(p); return; }
     cfg_gen_t *gen = cfg_current();
     pc_config_t *cfg = gen->cfg;
-    pc_match_t mt = {i9_dns_name(dst.addr), lwip_ntohl(dst.addr), lwip_ntohl(ip_2_ip4(addr)->addr), dport, 1};
+    pc_match_t mt = {i9_dns_name(dst.addr), lwip_ntohl(dst.addr), lwip_ntohl(ip_2_ip4(addr)->addr), dport, 1,
+                     cfg->n_srcmac ? i9_lan_mac(ip_2_ip4(addr)->addr) : NULL};
     int t = pc_route(cfg, &mt, NULL);
     if (t == PC_TARGET_REJECT) { n_dropped++; pbuf_free(p); return; }
     int kind = U_DIRECT;
