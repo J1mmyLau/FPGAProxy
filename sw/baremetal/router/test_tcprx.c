@@ -5,7 +5,9 @@
  * in virtual time, with the memory the router needs: RX DMA buffers (half of them lent), then heap.
  * Build: as test_tcpcc.c (tree with lwip-patches/ up to 0018; -DNO_RX_REFUSE: without its check).
  *   tcprx server_algo rtt_ms loss rate_mbit buf_bdp secs conns
- * Environment: WND=kb (WND_MAX), BUDGET=kb (WND_BUDGET), CPU=mbit the router's own speed, HEAP=kb free,
+ * The line's buffer is the only loss a large window brings here; on a real line it brought more
+ * (proxy_lwip.c, WND_PER_US).
+ * Environment: WND=kb (a fixed limit; default: by the RTT), BUDGET=kb (WND_BUDGET), CPU=mbit the router's own speed, HEAP=kb free,
  * OVER=n (all windows together at most n/4 of the room there is; 8, 0: no such limit), GUARD=kb (free heap
  * below which windows stop growing),
  * OLDGUARD=1 (grow only with ADMIT_RESERVE + 2 x the step free), STALL=1 the clients stop at the middle. */
@@ -95,7 +97,7 @@ static err_t nif_init(struct netif *n) { n->output = out; n->mtu = 1500; n->name
 /* Router side: the proxy's connections. */
 typedef struct { struct tcp_pcb *pcb; uint32_t r_len, r_wmax, rtt, ep_in; uint64_t ep_t0, got; } conn_t;
 static conn_t cn[MAXC]; static int nc, stalled;
-static uint32_t wnd_max = 3072 << 10, wnd_budget = 5120 << 10, heap_kb = 4400, wnd_extra; static int oldguard;
+static uint32_t wnd_max, /* 0: by the RTT, as wnd_cap(). */ wnd_budget = 5120 << 10, heap_kb = 4400, wnd_extra; static int oldguard;
 static uint32_t held_frames;             /* In r_in and the out-of-order queues (counted each ms). */
 static uint32_t peak_held, peak_oo, min_heap = ~0u;
 static uint32_t heap_free(void) {
@@ -112,9 +114,9 @@ int i9_rx_refuse(struct tcp_pcb *pcb, int ooo) {                 /* (As in proxy
     return 1;
 }
 static uint32_t guard = 1536 << 10, over = 8;        /* over: promised / room, in quarters. */
-static uint32_t grow_by(uint32_t cur) {
+static uint32_t grow_by(uint32_t cur, uint32_t rtt_us) {
     uint32_t g = cur, h = heap_free(), room = (704 << 10) + (h > (1536 << 10) ? (h - (1536 << 10)) / 10 * 9 : 0);
-    uint32_t max = wnd_max, budget = wnd_budget;
+    uint32_t max = wnd_max ? wnd_max : rtt_us * 11 < (1024 << 10) ? 1024 << 10 : LWIP_MIN(rtt_us * 11, 2048u << 10), budget = wnd_budget;
     if (!oldguard && over) { max = LWIP_MIN(max, room); budget = LWIP_MIN(budget, room / 4 * over); }
     if (cur + g > max) g = max > cur ? max - cur : 0;
     if (wnd_extra + g > budget) g = budget > wnd_extra ? budget - wnd_extra : 0;
@@ -125,7 +127,7 @@ static void tune(conn_t *c, uint32_t in, uint32_t backlog) {
     c->ep_in += in;
     if (now_us - c->ep_t0 < c->rtt) return;
     if (c->ep_in >= c->r_wmax / 2 && backlog <= c->r_wmax / 4) {
-        uint32_t g = grow_by(c->r_wmax);
+        uint32_t g = grow_by(c->r_wmax, c->rtt);
         if (g) { c->r_wmax += g; c->pcb->rcv_wnd_max += g; wnd_extra += g; for (uint32_t k = g; k;) { u16_t s = (u16_t)LWIP_MIN(k, 0xf000); tcp_recved(c->pcb, s); k -= s; } }
     }
     c->ep_in = 0; c->ep_t0 = now_us;

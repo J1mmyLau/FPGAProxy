@@ -49,11 +49,25 @@
  * A window is a promise: it takes memory only while a hole waits for its retransmission (then up to
  * all of it: a window above what fits, ~3.3 MB, is slower: part of it is refused, and lost) or the
  * client is slower than the server. So they promise more than there is, and i9_rx_refuse() keeps
- * the rest of the router in memory; with less heap free the limits come down (rx_room()). Measured
- * with test_tcprx.c: 3 MB / 5 MB against 2 MB / 3 MB: one download +15..50%, four at 150 ms
- * +30..40%. */
-#define WND_MAX       (3 * 1024 * 1024)
+ * the rest of the router in memory; with less heap free the limits come down (rx_room()).
+ * A connection's limit follows its RTT (wnd_cap()): a server's slow start runs up to the window, and
+ * past what the line buffers it loses hundreds of segments. Measured on the board (12-17, downloads
+ * through the proxy, medians in Mbit/s, limit 1 / 2 / 3 MB): RTT 77 ms 66 / 62 / 25, 188 ms
+ * 20 / 28 / 17. (test_tcprx.c found 3 MB the fastest: its line has no such losses.) */
+#define WND_LOW       (1024 * 1024)
+#define WND_MAX       (2 * 1024 * 1024)
+#define WND_PER_US    11                 /* Bytes per us of RTT between them: 88 Mbit/s. */
 #define WND_BUDGET    (5 * 1024 * 1024)
+#ifdef I9_TUNE      /* Trial builds: changed at run time (control.c, PUT /debug/tune), for A/B tests on one line. */
+extern uint32_t i9_tune_wnd, i9_tune_budget, i9_tune_cc;
+#define WND_MAX_NOW(pc) (i9_tune_wnd ? i9_tune_wnd : wnd_cap(pc))    /* (0: by the RTT.) */
+#define WND_BUDGET_NOW i9_tune_budget
+#define REMOTE_CC_NOW  i9_tune_cc
+#else
+#define WND_MAX_NOW(pc) wnd_cap(pc)
+#define WND_BUDGET_NOW WND_BUDGET
+#define REMOTE_CC_NOW  REMOTE_CC
+#endif
 /* Free heap below which data out of order, and data for a client that does not take it, is refused
  * (lwip-patches/0018): above ADMIT_RESERVE, so that new connections still find room. */
 #define RX_OOO_RESERVE (ADMIT_RESERVE + 512 * 1024)
@@ -132,6 +146,9 @@ static uint32_t n_active, n_total, n_rejected, n_failed, n_evicted, n_paused, pe
 static uint32_t n_err_c[3], n_err_r[3], n_codec, n_idle;
 static inline int err_class(err_t e) { return e == ERR_RST ? 0 : e == ERR_ABRT ? 1 : 2; }
 static uint32_t kill_pending;
+#ifdef I9_TUNE
+uint32_t i9_tune_wnd, i9_tune_budget = WND_BUDGET, i9_tune_cc = REMOTE_CC;
+#endif
 static uint32_t wnd_extra, sbuf_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
 static uint32_t n_wnd_back, n_wnd_back_ooseq;           /* Taken back idle (with segments out of order). */
 static uint64_t bytes_up, bytes_down;
@@ -783,6 +800,12 @@ static uint32_t rx_room(void) {
     return RX_LENT + (h > RX_OOO_RESERVE ? (uint32_t)(h - RX_OOO_RESERVE) / 10 * 9 : 0);
 }
 
+/* The receive window's limit: for the RTT measured as the connection was made. */
+static uint32_t wnd_cap(const pconn_t *pc) {
+    uint32_t us = pc->rtt / (CONFIG_CLOCK_FREQUENCY / 1000000);
+    return us >= WND_MAX / WND_PER_US ? WND_MAX : LWIP_MAX(us * WND_PER_US, WND_LOW);
+}
+
 static err_t remote_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
 /* (lwip-patches/0018, from tcp_receive().) */
 int i9_rx_refuse(struct tcp_pcb *pcb, int out_of_order) {
@@ -802,7 +825,7 @@ static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog)
     /* (backlog: what waited on our side before the data just received: a GRO run is ~46 KB.) */
     if (pc->ep_in >= pc->r_wmax / 2 && backlog <= pc->r_wmax / 4 && (pc->r->flags & TF_WND_SCALE)) {
         uint32_t room = rx_room();
-        uint32_t g = grow_by(pc->r_wmax, LWIP_MIN(WND_MAX, room), wnd_extra, LWIP_MIN(WND_BUDGET, 2 * room));
+        uint32_t g = grow_by(pc->r_wmax, LWIP_MIN(WND_MAX_NOW(pc), room), wnd_extra, LWIP_MIN(WND_BUDGET_NOW, 2 * room));
         if (g && heap_free() >= LWIP_MIN((size_t)RX_OOO_RESERVE, ADMIT_RESERVE + 2 * (size_t)g)) {
             pc->r_wmax += g; pc->r->rcv_wnd_max += g;
             pc->r_wnd += g;                              /* Opened at the end of the pump. */
@@ -941,7 +964,7 @@ static void start_remote(pconn_t *pc) {
     tcp_sent(pc->r, sent_cb);
     tcp_err(pc->r, remote_err);
     tcp_nagle_disable(pc->r);
-    if (!chained) tcp_cc_set(pc->r, REMOTE_CC);          /* (Not over the loopback.) */
+    if (!chained) tcp_cc_set(pc->r, REMOTE_CC_NOW);          /* (Not over the loopback.) */
     pc->state = S_CONNECT;
     pc->ep_t0 = (uint32_t)i9_cycles();
     err_t ce = tcp_connect(pc->r, &to, port, remote_connected);

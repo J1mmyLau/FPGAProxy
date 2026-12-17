@@ -347,6 +347,21 @@ static int handle(const char *method, char *path, const char *req, const char *b
         ob_put(o, p[2], n[2]);
         return o->oom ? 500 : 200;
     }
+#ifdef I9_TUNE
+    if (!strcmp(path, "/debug/tune")) {      /* ?wnd=<KB>&budget=<KB>&cc=<TCP_CC_..>: for new growth / connections. */
+        extern uint32_t i9_tune_wnd, i9_tune_budget, i9_tune_cc;
+        const char *q;
+        if (!strcmp(method, "PUT")) {
+            if ((q = strstr(req_query, "wnd=")) != NULL)    i9_tune_wnd = (uint32_t)strtoul(q + 4, NULL, 10) << 10;
+            if ((q = strstr(req_query, "budget=")) != NULL) i9_tune_budget = (uint32_t)strtoul(q + 7, NULL, 10) << 10;
+            if ((q = strstr(req_query, "cc=")) != NULL)     i9_tune_cc = (uint32_t)strtoul(q + 3, NULL, 10);
+        }
+        snprintf(tmp, sizeof(tmp), "{\"wnd\":%lu,\"budget\":%lu,\"cc\":%lu}", (unsigned long)(i9_tune_wnd >> 10),
+                 (unsigned long)(i9_tune_budget >> 10), (unsigned long)i9_tune_cc);
+        ob_str(o, tmp);
+        return 200;
+    }
+#endif
     if (!strcmp(method, "POST") && (!strcmp(path, "/restart") || !strcmp(path, "/debug/trap") ||
                                     !strcmp(path, "/debug/hang") || !strcmp(path, "/debug/hwhang") ||
                                     !strcmp(path, "/debug/assert"))) {

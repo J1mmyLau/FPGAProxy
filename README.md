@@ -162,7 +162,7 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
     * 其他主机的 UDP 交给一个"兜底" UDP pcb（UDP/53 仍由 DNS 中继处理）；
     * 连接按四元组建哈希索引（含 TIME-WAIT），上千条连接时建连开销不随连接数增长；
     * 零拷贝 `tcp_write_ref`。
-  * 0006–0007：每个 pcb 单独的接收窗口上限（代理按 RTT 和吞吐自动把窗口加大：接收最多 3 MB、合计 5 MB，发送缓冲最多 2 MB、合计 3 MB）；
+  * 0006–0007：每个 pcb 单独的接收窗口上限（代理按 RTT 和吞吐自动把窗口加大：接收按 RTT 给 1–2 MB、合计 5 MB，发送缓冲最多 2 MB、合计 3 MB）；
     GSO 段不做 IP 分片。
   * 0008：**按对端 SACK 恢复丢包**。原来的 Reno 一窗丢多个包就只能等超时，然后整窗重发；而且 macOS 的重复 ACK
     会缩窗口，根本不触发快速重传。现在按帧补发空洞（≤ 1 个 MSS，拷进新 pbuf，不受 TX 队列引用影响），
@@ -191,7 +191,10 @@ late-ALU 的分支判定经 PC 重定向，连到 BTB、GShare 和取指 RAM 的
     * 都带 RACK 丢包检测（RFC 8985）和 pacing；在途满 8 帧（或早期丢过包）才分配状态，对端没有 SACK 时仍用 lwIP 的 NewReno；
     * 发往服务器的方向用 BBR（`REMOTE_CC`），局域网侧仍是 NewReno；
     * 模拟链路（`test_tcpcc.c`）上传，80 ms / 50 Mbit/s，NewReno / CUBIC / BBR：无丢包 33 / 46 / 44 Mbit/s，
-      0.1% 丢包 6.4 / 13.8 / 44，1% 丢包 2.1 / 4.4 / 43。
+      0.1% 丢包 6.4 / 13.8 / 44，1% 丢包 2.1 / 4.4 / 43；
+    * 真实线路（RTT 77 ms，经代理上传，同一固件交替测，两次的中位数）：3.6 / 12 / 20 和 4.0 / 38 / 45 Mbit/s。
+    * 接收窗口不是越大越好：同一条线路上限 1 / 2 / 3 MB 下载 66 / 62 / 25 Mbit/s，RTT 188 ms 时 20 / 28 / 17（每档 6–7 轮，
+      波动大）：服务器慢启动一直加速到窗口上限，冲过线路缓冲就成批丢包。所以上限按 RTT 取 1–2 MB（11 KB/ms）。
   * 0018：内存不足时，窗口已加大的连接先拒收乱序段、再拒收客户端没取走的数据，给新连接留约 1 MB。
 * **proxy-core**（`sw/proxy/core`，与 Linux 版共用的可移植 C 库）：
   * 可插拔协议接口 `pc_proto.h`：协议只是编解码器，不做 I/O、**不持有数据缓冲区**（会话几百字节）；
@@ -707,6 +710,9 @@ CABLE=ft2232 CONSOLE=jtag scripts/board.sh boot      # 比特流进 SRAM + 串�
 固件进入主循环后，控制台输出先进 32 KB 缓冲、由主循环按 UART FIFO 余量送出，打印不会阻塞转发；
 开机阶段的输出仍同步等待 UART，所以 JTAG 控制台版本启动时要有终端在读。`scripts/term.py` 可以在
 伪终端里运行 litex_term 并把输出记到文件（`--log`、`--secs`、`--until`）。
+
+调试固件：上面的 `make` 加 `EXTRA_CFLAGS=-DI9_TUNE`，多一个 `PUT /debug/tune?wnd=<KB>&budget=<KB>&cc=<0 NewReno|1 CUBIC|2 BBR>`
+（`wnd=0`：按 RTT，默认），运行中切换接收窗口上限和拥塞控制，对之后的新连接生效，用来在同一条线路上交替对比。
 
 > LiteEth 的 7 系列 RGMII PHY 只支持 1000 Mbps：两个网口的对端必须是千兆口。
 
