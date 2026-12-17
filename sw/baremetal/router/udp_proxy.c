@@ -17,6 +17,7 @@
 #include "lwip/ip.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/prot/udp.h"
+#include "lwip/priv/tcp_cc.h"
 #include "router.h"
 #include "pc_config.h"
 #include "pc_proto.h"
@@ -241,6 +242,7 @@ static uflow_t *flow_get(cfg_gen_t *gen, const ip4_addr_t *src, u16_t sport, int
         tcp_recv(f->tcp, stream_recv);
         tcp_err(f->tcp, stream_err);
         tcp_nagle_disable(f->tcp);
+        tcp_cc_set(f->tcp, TCP_CC_BBR);
         if (tcp_connect(f->tcp, &gen->ob_ip[target], ob->port, stream_connected) != ERR_OK) flow_free(f);
         return f;
     }

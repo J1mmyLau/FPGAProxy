@@ -757,7 +757,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 
 ### 10.3 新固件功能
 
-- 窗口自动调节：按 RTT 和每个 RTT 的收发量调整，单连接最多 2 MB，全部连接共 3 MB 预算，空闲 2 s 后收回。
+- 窗口自动调节：按 RTT 和每个 RTT 的收发量调整，接收窗口单连接最多 3 MB、全部连接共 5 MB，发送缓冲 2 MB / 3 MB，空闲 2 s 后收回；内存不足时上限随之降低，并拒收大窗口连接的乱序数据（补丁 0018）。
   真实外网上的单连接吞吐原来受 64 KB 窗口限制。
 - simple-obfs（http）：机场常见的 ss + obfs 节点可以直接用。
 - url-test / fallback 健康检查。
@@ -817,7 +817,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | `sim/` | Verilator 仿真 SoC、SPI NOR Flash 模型 | 约 800 行 |
 | `sw/baremetal/router/` | 裸机路由固件：主循环、网卡驱动、DHCP、DNS、代理引擎、UDP 代理、TCP NAT、ICMP NAT、控制 API、Flash | 约 3,800 行 C |
 | `sw/baremetal/common/` | 平台层：分配器、memcpy 分流、时间 | 约 400 行 |
-| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×13 | — |
+| `sw/baremetal/lwip-patches/` | lwIP 补丁 ×18 | — |
 | `sw/proxy/core/` | proxy-core：密码学、AEAD 后端、协议插件、配置 / 规则 / 规则数据库 / 嗅探 | 约 3,800 行 C |
 | `sw/proxy/test/` | 主机单元测试、Linux 端到端、仿真端到端 | 约 1,500 行 |
 | `sw/proxy/linux/`、`sw/buildroot/`、`sw/bootimg/`、`sw/dts/` | Linux 版：`proxyd`、Buildroot 外部树、加载器、设备树 | — |
@@ -837,7 +837,7 @@ FIN / RST → 仍上送 CPU → 关闭后收回计数、删表项
 | NAT 端口段 | 16384–49151 | `tcp_nat.c` |
 | 代理连接空闲 / 让位 | 300 s / 30 s | `proxy_lwip.c` |
 | 接纳预留（TCP / UDP） | 1 MB / 768 KB | `proxy_lwip.c`、`udp_proxy.c` |
-| TCP 接收窗口 / 发送缓冲 | 初始 44 × MSS / 64 × MSS，代理连接自动加大到 ≤ 2 MB（共 3 MB） | `lwipopts.h`、`proxy_lwip.c` |
+| TCP 接收窗口 / 发送缓冲 | 初始 44 × MSS / 64 × MSS，代理连接自动加大到 ≤ 3 MB / 2 MB（共 5 MB / 3 MB） | `lwipopts.h`、`proxy_lwip.c` |
 | DNS 地址 → 域名记录 | 1024 条 | `dnsrelay.c` |
 | 控制台缓冲 | 32 KB | `main.c` |
 | PHY 链路检查 | 每 10 s，约 0.9 ms | `main.c` |

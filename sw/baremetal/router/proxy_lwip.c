@@ -26,6 +26,7 @@
 #include "lwip/stats.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/prot/tcp.h"
+#include "lwip/priv/tcp_cc.h"
 #include "lwip/prot/udp.h"
 #include <generated/csr.h>
 #include "i9_hooks.h"
@@ -44,8 +45,29 @@
 #define HEAP_RESERVE  (256 * 1024)     /* Heap kept for control segments, RX compaction, new pcbs. */
 #define SMALL_STEP    (16 * 1024 + 512)  /* Larger protocol steps are gathered per connection. */
 #define PERIOD_MS     50
-#define WND_MAX       (2 * 1024 * 1024)  /* A connection's receive window / send buffer, at most. */
-#define WND_BUDGET    (3 * 1024 * 1024)  /* Their growth above the defaults, all connections. */
+/* A connection's receive window, at most, and the growth of all of them above the default (wnd_tune).
+ * A window is a promise: it takes memory only while a hole waits for its retransmission (then up to
+ * all of it: a window above what fits, ~3.3 MB, is slower: part of it is refused, and lost) or the
+ * client is slower than the server. So they promise more than there is, and i9_rx_refuse() keeps
+ * the rest of the router in memory; with less heap free the limits come down (rx_room()). Measured
+ * with test_tcprx.c: 3 MB / 5 MB against 2 MB / 3 MB: one download +15..50%, four at 150 ms
+ * +30..40%. */
+#define WND_MAX       (3 * 1024 * 1024)
+#define WND_BUDGET    (5 * 1024 * 1024)
+/* Free heap below which data out of order, and data for a client that does not take it, is refused
+ * (lwip-patches/0018): above ADMIT_RESERVE, so that new connections still find room. */
+#define RX_OOO_RESERVE (ADMIT_RESERVE + 512 * 1024)
+#define RX_RESERVE    (ADMIT_RESERVE + 128 * 1024)
+#define RX_LENT       (704 * 1024)
+#define WND_SMALL     (256 * 1024)     /* (Windows up to this: out of order too until RX_RESERVE.) */
+/* Send buffers (copies of the data: memory really used): at most, and the growth of all. */
+#define SBUF_MAX      (2 * 1024 * 1024)
+#define SBUF_BUDGET   (3 * 1024 * 1024)
+/* Congestion control towards servers (lwip-patches/0017, measured with test_tcpcc.c): BBR. The LAN
+ * side keeps lwIP's NewReno (a short path, little loss). */
+#ifndef REMOTE_CC
+#define REMOTE_CC     TCP_CC_BBR
+#endif
 #ifndef WND_IDLE_MS
 #define WND_IDLE_MS   2000               /* Idle this long: back to the defaults. */
 #endif
@@ -110,7 +132,7 @@ static uint32_t n_active, n_total, n_rejected, n_failed, n_evicted, n_paused, pe
 static uint32_t n_err_c[3], n_err_r[3], n_codec, n_idle;
 static inline int err_class(err_t e) { return e == ERR_RST ? 0 : e == ERR_ABRT ? 1 : 2; }
 static uint32_t kill_pending;
-static uint32_t wnd_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
+static uint32_t wnd_extra, sbuf_extra, n_wnd_grow, n_sbuf_grow;    /* Window / send buffer growth (wnd_tune). */
 static uint32_t n_wnd_back, n_wnd_back_ooseq;           /* Taken back idle (with segments out of order). */
 static uint64_t bytes_up, bytes_down;
 #if LWIP_TCP_SACK_RECOVERY && TCP_TLP
@@ -278,7 +300,7 @@ static void conn_kill_now(pconn_t *pc) {
         printf("perf: %s %s up %lu B down %lu B in %lu kcycles (rtt %lu us, window %lu KB, send buffer %lu KB"
 #if LWIP_TCP_SACK_RECOVERY
             ", losses so far: fast %lu holes %lu rto %lu tlp %lu busy %lu lost %lu; received out of order %lu dup %lu"
-            ", queued at the end %lu, walks %lu steps %lu"
+            ", queued at the end %lu, walks %lu steps %lu; pace %lu KB/s, lowest rtt %lu us"
 #endif
             ")\n",
             pc->host[0] ? pc->host : ip4addr_ntoa(&pc->odst),
@@ -290,7 +312,9 @@ static void conn_kill_now(pconn_t *pc) {
             , (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
             (unsigned long)TLP_COUNT, (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost,
             (unsigned long)tcp_stat_rx_ooo, (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_oo_fast,
-            (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps
+            (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps,
+            (unsigned long)(pc->r && pc->r->cc ? pc->r->cc->rate >> 10 : 0),
+            (unsigned long)(pc->r && pc->r->cc ? pc->r->cc->min_rtt : 0)
 #endif
             );
 #ifdef I9_PROFILE
@@ -302,7 +326,8 @@ static void conn_kill_now(pconn_t *pc) {
     if (pc->r) { pcb_detach(pc->r); if (abort || tcp_close(pc->r) != ERR_OK) tcp_abort(pc->r); pc->r = NULL; }
     q_free(&pc->c_in, &pc->c_tail, &pc->c_len);
     q_free(&pc->r_in, &pc->r_tail, &pc->r_len);
-    wnd_extra -= pc->s_extra + (pc->r_wmax > TCP_WND ? pc->r_wmax - TCP_WND : 0);
+    sbuf_extra -= pc->s_extra;
+    wnd_extra -= pc->r_wmax > TCP_WND ? pc->r_wmax - TCP_WND : 0;
     pc->s_extra = 0; pc->r_wmax = TCP_WND;
     if (pc->big) { pc_free(pc->big); pc->big = NULL; }
     pc->state = S_DEAD;
@@ -742,14 +767,31 @@ static void gso_enable(struct tcp_pcb *pcb, int set_cwnd) {
  * on the handshake), when most of the receive window came in while little of it was left waiting
  * for the client side, the window (not the proxy, not the client) limits the transfer: it doubles;
  * likewise the send buffer when most of it was acknowledged in the RTT while the client had more
- * to send. Bounded per connection (WND_MAX) and in total (WND_BUDGET), only while the heap has
+ * to send. Bounded per connection (WND_MAX, SBUF_MAX) and in total (.._BUDGET), only while the heap has
  * room; back to the defaults after WND_IDLE_MS idle. */
-static uint32_t grow_by(uint32_t cur) {
+static uint32_t grow_by(uint32_t cur, uint32_t max, uint32_t extra, uint32_t budget) {
     uint32_t g = cur;
-    if (cur + g > WND_MAX) g = WND_MAX > cur ? WND_MAX - cur : 0;
-    if (wnd_extra + g > WND_BUDGET) g = WND_BUDGET > wnd_extra ? WND_BUDGET - wnd_extra : 0;
-    if (heap_free() < ADMIT_RESERVE + 2 * (size_t)g) g = 0;
+    if (cur + g > max) g = max > cur ? max - cur : 0;
+    if (extra + g > budget) g = budget > extra ? budget - extra : 0;
     return g & ~0xfffu;
+}
+
+/* Received data that fits now: in the RX buffers the WAN MAC lends before it copies (netif_ethdma.c:
+ * half of 1024, a frame each), and in the heap above what is kept free. */
+static uint32_t rx_room(void) {
+    size_t h = heap_free();
+    return RX_LENT + (h > RX_OOO_RESERVE ? (uint32_t)(h - RX_OOO_RESERVE) / 10 * 9 : 0);
+}
+
+static err_t remote_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
+/* (lwip-patches/0018, from tcp_receive().) */
+int i9_rx_refuse(struct tcp_pcb *pcb, int out_of_order) {
+    size_t h = heap_free();
+    if (h >= RX_OOO_RESERVE || pcb->rcv_wnd_max <= TCP_WND) return 0;   /* (Not grown: holds little.) */
+    if (out_of_order) return h < RX_RESERVE || pcb->rcv_wnd_max > WND_SMALL;
+    if (h >= RX_RESERVE || pcb->recv != remote_recv) return 0;
+    const pconn_t *pc = pcb->callback_arg;
+    return pc && pc->r_len >= TCP_WND;
 }
 
 static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog) {
@@ -759,8 +801,9 @@ static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog)
     if (now - pc->ep_t0 < pc->rtt) return;
     /* (backlog: what waited on our side before the data just received: a GRO run is ~46 KB.) */
     if (pc->ep_in >= pc->r_wmax / 2 && backlog <= pc->r_wmax / 4 && (pc->r->flags & TF_WND_SCALE)) {
-        uint32_t g = grow_by(pc->r_wmax);
-        if (g) {
+        uint32_t room = rx_room();
+        uint32_t g = grow_by(pc->r_wmax, LWIP_MIN(WND_MAX, room), wnd_extra, LWIP_MIN(WND_BUDGET, 2 * room));
+        if (g && heap_free() >= LWIP_MIN((size_t)RX_OOO_RESERVE, ADMIT_RESERVE + 2 * (size_t)g)) {
             pc->r_wmax += g; pc->r->rcv_wnd_max += g;
             pc->r_wnd += g;                              /* Opened at the end of the pump. */
             wnd_extra += g; n_wnd_grow++;
@@ -768,8 +811,11 @@ static void wnd_tune(pconn_t *pc, uint32_t in, uint32_t acked, uint32_t backlog)
     }
     uint32_t sbuf = TCP_SND_BUF + pc->s_extra;
     if ((pc->ep_acked >= sbuf / 2 || pc->ep_sfull) && pc->c_len >= TCP_MSS) {
-        uint32_t g = grow_by(sbuf);
-        if (g) { pc->s_extra += g; pc->r->snd_buf += g; wnd_extra += g; n_sbuf_grow++; }
+        uint32_t g = grow_by(sbuf, SBUF_MAX, sbuf_extra, SBUF_BUDGET);
+        if (g && heap_free() >= ADMIT_RESERVE + 2 * (size_t)g) {
+            pc->s_extra += g; pc->r->snd_buf += g; sbuf_extra += g; n_sbuf_grow++;
+            tcp_cc_more(pc->r);
+        }
     }
     pc->ep_in = pc->ep_acked = 0; pc->ep_sfull = 0; pc->ep_t0 = now;
 }
@@ -789,7 +835,7 @@ static void wnd_idle(pconn_t *pc) {
     }
     if (r && pc->s_extra && !r->unsent && !r->unacked && r->snd_buf >= pc->s_extra) {
         r->snd_buf -= pc->s_extra;
-        wnd_extra -= pc->s_extra; pc->s_extra = 0;
+        sbuf_extra -= pc->s_extra; pc->s_extra = 0;
     }
 }
 
@@ -895,6 +941,7 @@ static void start_remote(pconn_t *pc) {
     tcp_sent(pc->r, sent_cb);
     tcp_err(pc->r, remote_err);
     tcp_nagle_disable(pc->r);
+    if (!chained) tcp_cc_set(pc->r, REMOTE_CC);          /* (Not over the loopback.) */
     pc->state = S_CONNECT;
     pc->ep_t0 = (uint32_t)i9_cycles();
     err_t ce = tcp_connect(pc->r, &to, port, remote_connected);
@@ -1164,10 +1211,10 @@ void proxy_stats(void) {
         (unsigned long)(aead_st_ks_read() / 1000), (unsigned long)(aead_st_out_read() / 1000),
         (unsigned long)(aead_st_mac_read() / 1000), (unsigned long)(aead_st_drain_read() / 1000));
 #endif
-    printf("proxy windows: %lu receive window and %lu send buffer increases, %lu KB above the defaults now; "
-        "%lu windows taken back idle (%lu with segments out of order)\n",
-        (unsigned long)n_wnd_grow, (unsigned long)n_sbuf_grow, (unsigned long)(wnd_extra >> 10),
-        (unsigned long)n_wnd_back, (unsigned long)n_wnd_back_ooseq);
+    printf("proxy windows: %lu receive window and %lu send buffer increases, %lu + %lu KB above the defaults now; "
+        "%lu windows taken back idle (%lu with segments out of order); %lu segments refused (memory)\n",
+        (unsigned long)n_wnd_grow, (unsigned long)n_sbuf_grow, (unsigned long)(wnd_extra >> 10), (unsigned long)(sbuf_extra >> 10),
+        (unsigned long)n_wnd_back, (unsigned long)n_wnd_back_ooseq, (unsigned long)tcp_stat_rx_refused);
     printf("proxy ends: client rst %lu abort %lu other %lu, remote rst %lu abort %lu other %lu, codec %lu, idle %lu\n",
         (unsigned long)n_err_c[0], (unsigned long)n_err_c[1], (unsigned long)n_err_c[2],
         (unsigned long)n_err_r[0], (unsigned long)n_err_r[1], (unsigned long)n_err_r[2],
@@ -1176,11 +1223,12 @@ void proxy_stats(void) {
     printf("tcp losses: %lu fast retransmits, %lu SACK holes resent, %lu retransmission time-outs, "
         "%lu tail loss probes, %lu put off (segment held by the driver), %lu resent pieces lost again; received %lu segments "
         "out of order, %lu duplicates, %lu outside the window; out-of-order queue: %lu segments queued at "
-        "its end directly, %lu walks, %lu steps\n",
+        "its end directly, %lu walks, %lu steps; %lu bulk senders (cc %d), %lu paced waits\n",
         (unsigned long)tcp_stat_fast, (unsigned long)tcp_stat_holes, (unsigned long)tcp_stat_rto,
         (unsigned long)TLP_COUNT, (unsigned long)tcp_stat_busy, (unsigned long)tcp_stat_lost,
         (unsigned long)tcp_stat_rx_ooo, (unsigned long)tcp_stat_rx_dup, (unsigned long)tcp_stat_rx_oow, (unsigned long)tcp_stat_oo_fast,
-        (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps);
+        (unsigned long)tcp_stat_oo_walks, (unsigned long)tcp_stat_oo_steps,
+        (unsigned long)tcp_stat_cc, REMOTE_CC, (unsigned long)tcp_stat_paced);
 #endif
 #ifndef PC_NO_VLESS
     if (pc_vless_direct[0] | pc_vless_direct[1])

@@ -99,6 +99,21 @@ void *pc_calloc(size_t n, size_t size);
 #ifndef TCP_TMR_INTERVAL
 #define TCP_TMR_INTERVAL            50
 #endif
+/* Congestion control of what we send (lwip-patches/0017, core/tcp_cc.c), per connection: CUBIC or
+ * BBR with tcp_cc_set() (the proxy's remote side), else lwIP's NewReno. Paced segments: tcp_cc_poll(). */
+#ifndef LWIP_TCP_CC
+#define LWIP_TCP_CC                 1
+#endif
+#include <stdint.h>
+uint32_t i9_now_us(void);
+#define TCP_CC_US()                 i9_now_us()
+/* Memory short: received data is not taken, as if lost (lwip-patches/0018): the windows promise more
+ * than there is (proxy_lwip.c WND_BUDGET, i9_rx_refuse()). */
+#ifndef NO_RX_REFUSE
+struct tcp_pcb;
+int i9_rx_refuse(struct tcp_pcb *pcb, int out_of_order);
+#define TCP_RX_REFUSE(pcb, ooo)     i9_rx_refuse(pcb, ooo)
+#endif
 #define LWIP_TCP_PCB_HASH           1               /* Connection index (lwip-patches/0003): O(1) demux with ~2000 pcbs */
 /* TCP timer passes in slices (lwip-patches/0015): with thousands of connections one pass over the
  * pcbs took up to ~10 ms; it now stops when the main loop's time for timers (TMR_TIME_US, main.c)

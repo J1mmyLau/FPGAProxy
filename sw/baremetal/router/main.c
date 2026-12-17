@@ -23,6 +23,7 @@
 #include "lwip/netif.h"
 #include "lwip/apps/sntp.h"
 #include "lwip/tcp.h"
+#include "lwip/priv/tcp_cc.h"
 #include "netif_liteeth.h"
 #include "router.h"
 #include "thermal.h"
@@ -392,6 +393,13 @@ void i9_set_time(uint32_t unix_sec) {
 }
 int64_t pc_time(void) {
     return time_base ? (int64_t)time_base + (int64_t)((i9_now_ms() - time_ms_at) / 1000) : 0;
+}
+
+/* Microseconds, wrapping (lwIP's pacing and RTT samples): cycles x 2^32 us-per-cycle, no division. */
+uint32_t i9_now_us(void) {
+    enum { M = (uint32_t)((1000000ull << 32) / CONFIG_CLOCK_FREQUENCY) };
+    uint64_t c = pc_cycles64();
+    return (uint32_t)(c >> 32) * M + (uint32_t)(((c & 0xffffffffu) * (uint64_t)M) >> 32);
 }
 
 uint32_t i9_rand32(void) { uint32_t r; pc_random((uint8_t *)&r, 4); return r; }
@@ -969,6 +977,7 @@ int main(void) {
         tmr_t0 = (uint32_t)t2;
         sys_check_timeouts();
         tcp_tmr_more();
+        tcp_cc_poll();
         uint64_t t3 = i9_cycles();
         ph_now = PH_PROXY;
         proxy_poll();
@@ -990,6 +999,7 @@ int main(void) {
         tmr_t0 = t2;
         sys_check_timeouts();
         tcp_tmr_more();
+        tcp_cc_poll();              /* (Paced segments whose time has come.) */
         uint32_t t3 = (uint32_t)i9_cycles();
         proxy_poll();
         thermal_poll();

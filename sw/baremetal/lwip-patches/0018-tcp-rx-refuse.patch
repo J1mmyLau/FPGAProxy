@@ -1,0 +1,46 @@
+diff -ruN new/src/core/tcp_in.c n18/src/core/tcp_in.c
+--- new/src/core/tcp_in.c	2026-12-17 03:35:27.074383307 +0800
++++ n18/src/core/tcp_in.c	2026-12-17 03:35:27.290384768 +0800
+@@ -1965,6 +1965,18 @@
+        processed. */
+     if (TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt,
+                         pcb->rcv_nxt + pcb->rcv_wnd - 1)) {
++#ifdef TCP_RX_REFUSE
++      /* (lwip-patches/0018: memory is short: the data is not taken, as if lost (out of order: with a
++         duplicate ACK). The windows may then promise more than there is: without, data waiting for a
++         hole took all of it, and what would have filled the hole found none.) */
++      if (TCP_RX_REFUSE(pcb, pcb->rcv_nxt != seqno)) {
++        tcp_stat_rx_refused++;
++        if (pcb->rcv_nxt != seqno) {
++          tcp_send_empty_ack(pcb);
++        }
++        return;
++      }
++#endif
+       if (pcb->rcv_nxt == seqno) {
+         /* The incoming segment is the next in sequence. We check if
+            we have to trim the end of the segment and update rcv_nxt
+diff -ruN new/src/core/tcp_out.c n18/src/core/tcp_out.c
+--- new/src/core/tcp_out.c	2026-12-17 03:35:27.074383307 +0800
++++ n18/src/core/tcp_out.c	2026-12-17 03:35:27.294384797 +0800
+@@ -1699,7 +1699,7 @@
+ 
+ #if LWIP_TCP_SACK_RECOVERY
+ u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
+-u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow, tcp_stat_rx_refused;
+ u32_t tcp_stat_oo_fast, tcp_stat_oo_walks, tcp_stat_oo_steps;
+ 
+ /**
+diff -ruN new/src/include/lwip/tcp.h n18/src/include/lwip/tcp.h
+--- new/src/include/lwip/tcp.h	2026-12-17 03:35:27.074383307 +0800
++++ n18/src/include/lwip/tcp.h	2026-12-17 03:35:27.294384797 +0800
+@@ -543,7 +543,7 @@
+    received out of order, already received (duplicates), outside the window. */
+ extern u32_t tcp_stat_holes, tcp_stat_fast, tcp_stat_rto, tcp_stat_busy, tcp_stat_lost;
+ extern u32_t tcp_stat_tlp;
+-extern u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow;
++extern u32_t tcp_stat_rx_ooo, tcp_stat_rx_dup, tcp_stat_rx_oow, tcp_stat_rx_refused;
+ /* Out-of-sequence queue: segments appended at its end through the hint, walks, walk steps. */
+ extern u32_t tcp_stat_oo_fast, tcp_stat_oo_walks, tcp_stat_oo_steps;
+ #endif /* LWIP_TCP_SACK_RECOVERY */

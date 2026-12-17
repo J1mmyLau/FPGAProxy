@@ -1,0 +1,1477 @@
+diff -ruN base/src/core/tcp.c new/src/core/tcp.c
+--- base/src/core/tcp.c	2026-12-17 01:38:55.842312312 +0800
++++ new/src/core/tcp.c	2026-12-17 03:35:27.074383307 +0800
+@@ -107,6 +107,7 @@
+ #include "lwip/memp.h"
+ #include "lwip/tcp.h"
+ #include "lwip/priv/tcp_priv.h"
++#include "lwip/priv/tcp_cc.h"
+ #include "lwip/debug.h"
+ #include "lwip/stats.h"
+ #include "lwip/ip6.h"
+@@ -217,6 +218,9 @@
+ #if LWIP_TCP_PCB_HASH
+   tcp_hash_del(pcb);
+ #endif
++#if LWIP_TCP_CC
++  tcp_cc_free(pcb);
++#endif
+   memp_free(MEMP_TCP_PCB, pcb);
+ }
+ 
+@@ -1473,6 +1477,10 @@
+             pcb->tlp_done = 1;
+ #endif
+ 
++#if LWIP_TCP_CC
++            if (pcb->cc == NULL)             /* (Else done: tcp_cc_rto.) */
++#endif
++            {
+             /* Reduce congestion window and ssthresh. */
+             eff_wnd = LWIP_MIN(pcb->cwnd, pcb->snd_wnd);
+             pcb->ssthresh = eff_wnd >> 1;
+@@ -1480,6 +1488,7 @@
+               pcb->ssthresh = (tcpwnd_size_t)(pcb->mss << 1);
+             }
+             pcb->cwnd = pcb->mss;
++            }
+             LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: cwnd %"TCPWNDSIZE_F
+                                          " ssthresh %"TCPWNDSIZE_F"\n",
+                                          pcb->cwnd, pcb->ssthresh));
+@@ -2383,6 +2392,10 @@
+     tcp_segs_free(pcb->unsent);
+     tcp_segs_free(pcb->unacked);
+     pcb->unacked = pcb->unsent = NULL;
++#if LWIP_TCP_CC
++    tcp_cc_free(pcb);
++    pcb->unacked_last = NULL;
++#endif
+ #if TCP_OVERSIZE
+     pcb->unsent_oversize = 0;
+ #endif /* TCP_OVERSIZE */
+diff -ruN base/src/core/tcp_cc.c new/src/core/tcp_cc.c
+--- base/src/core/tcp_cc.c	1970-01-01 08:00:00.000000000 +0800
++++ new/src/core/tcp_cc.c	2026-12-17 03:35:27.074383307 +0800
+@@ -0,0 +1,947 @@
++/**
++ * @file
++ * Congestion control and loss recovery of bulk senders (lwip-patches/0017).
++ *
++ * lwIP has NewReno only, with the first slow start ending at TCP_SND_BUF (93 KB here): on a path of
++ * 80 ms an upload got to 50 Mbit/s after 23 s without a single loss, and 0.1% of random losses held
++ * it at 6 Mbit/s. Per connection (tcp_cc_set):
++ *  - TCP_CC_CUBIC: RFC 9438, with HyStart++ (RFC 9406) leaving slow start before the queue fills.
++ *  - TCP_CC_BBR: the rate is the best delivery rate of the last 10 rounds, the window 2 x that x the
++ *    lowest RTT (BBR v1): losses alone do not slow it down, and the bottleneck's queue stays short.
++ * Both: losses are found by time (RACK, RFC 8985: something sent later has arrived), so a segment
++ * lost again when resent is found too; what is sent, new or again, is limited by what is in flight
++ * (SACKed and lost data not counted) and paced: tcp_output stops at the segment whose time has not
++ * come, tcp_cc_poll (main loop) goes on.
++ * The state (struct tcp_cc) is allocated when a connection starts to send in bulk; until then, to a
++ * peer without SACK, and without memory for it, lwIP's own code runs.
++ */
++#include "lwip/opt.h"
++#include "lwip/priv/tcp_cc.h"
++
++#if LWIP_TCP && LWIP_TCP_CC
++
++#include "lwip/priv/tcp_priv.h"
++#include "lwip/mem.h"
++#include "lwip/sys.h"
++#include <string.h>
++
++u32_t tcp_stat_cc, tcp_stat_paced;
++static struct tcp_cc *cc_wait, *cc_turn;       /* Connections waiting for their time to send. */
++/* Between two turns of the main loop nothing can be sent: the longest of late, us. That long a burst
++ * makes up for it (a fixed 1 ms capped the rate when a turn took 2). */
++static u32_t cc_poll_t, cc_gap_t, cc_gap, cc_gap_old, cc_slack = TCP_CC_BURST_US;
++static u32_t cc_count;                         /* States there are: without any nothing is measured. */
++
++enum { H_SS, H_CSS, H_CA };                    /* CUBIC: slow start, conservative, avoidance */
++enum { B_STARTUP, B_DRAIN, B_PROBE_BW, B_PROBE_RTT };
++
++#define CC_START_SEGS   8U                     /* In flight from which a connection gets a state */
++#define CC_SCAN         16                     /* Segments looked at per ACK while there are holes */
++/* A frame's payload (pcb->mss is larger with segmentation offload); the smallest window. */
++#define CC_MSS(pcb)     ((u32_t)LWIP_MIN((pcb)->mss, TCP_MSS))
++#define CC_MIN(pcb)     LWIP_MAX(4U * CC_MSS(pcb), (u32_t)(pcb)->mss)
++
++/* Waiting list ---------------------------------------------------------------------------------- */
++
++static void
++cc_unwait(struct tcp_cc *cc)
++{
++  struct tcp_cc **p;
++  if (cc->waiting) {
++    for (p = &cc_wait; *p != NULL && *p != cc; p = &(*p)->next);
++    if (*p == NULL) {
++      for (p = &cc_turn; *p != NULL && *p != cc; p = &(*p)->next);       /* (Within tcp_cc_poll.) */
++    }
++    if (*p != NULL) {
++      *p = cc->next;
++    }
++    cc->waiting = 0;
++  }
++}
++
++static void
++cc_enlist(struct tcp_cc *cc)
++{
++  if (!cc->waiting) {
++    cc->waiting = 1;
++    cc->next = cc_wait;
++    cc_wait = cc;
++  }
++}
++
++static void cc_reo_over(struct tcp_pcb *pcb, struct tcp_cc *cc);
++
++void
++tcp_cc_free(struct tcp_pcb *pcb)
++{
++  if (pcb->cc != NULL) {
++    cc_unwait(pcb->cc);
++    mem_free(pcb->cc);
++    cc_count--;
++    pcb->cc = NULL;
++  }
++}
++
++void
++tcp_cc_set(struct tcp_pcb *pcb, u8_t algo)
++{
++  pcb->cc_algo = algo;
++  if (algo != TCP_CC_RENO) {
++    pcb->ssthresh = TCP_CC_SSTHRESH_INF;
++  }
++}
++
++/* The send buffer was enlarged: the rate may grow again (BBR's STARTUP goes on). */
++void
++tcp_cc_more(struct tcp_pcb *pcb)
++{
++  if (pcb->cc != NULL) {
++    pcb->cc->full_n = 0;
++  }
++}
++
++u8_t
++tcp_cc_waiting(void)
++{
++  return cc_wait != NULL;
++}
++
++/* From the main loop: those whose time has come send on. */
++void
++tcp_cc_poll(void)
++{
++  struct tcp_cc *cc;
++  u32_t now, gap;
++  if (cc_count == 0) {
++    return;
++  }
++  now = TCP_CC_US();
++  gap = now - cc_poll_t;
++  cc_poll_t = now;
++  if (now - cc_gap_t > 100000U) {              /* (The longest of the last 100..200 ms.) */
++    cc_gap_old = cc_gap;
++    cc_gap = 0;
++    cc_gap_t = now;
++  }
++  cc_gap = LWIP_MAX(cc_gap, LWIP_MIN(gap, TCP_CC_BURST_MAX_US));
++  cc_slack = LWIP_MAX(LWIP_MAX(cc_gap, cc_gap_old), TCP_CC_BURST_US);
++  if (cc_wait == NULL) {
++    return;
++  }
++  cc_turn = cc_wait;
++  cc_wait = NULL;
++  while ((cc = cc_turn) != NULL) {
++    u8_t go = 0;
++    cc_turn = cc->next;
++    cc->waiting = 0;
++    if (cc->reo_on && (s32_t)(now - cc->reo_t) >= 0) {
++      cc->reo_on = 0;
++      cc_reo_over(cc->pcb, cc);
++      go = 1;
++    }
++    if (cc->paced && (s32_t)(now - cc->next_t) >= 0) {
++      cc->paced = 0;
++      go = 1;
++    }
++    if (go) {
++      tcp_output(cc->pcb);                     /* (Puts it back into cc_wait if there is more.) */
++    }
++    if (cc->paced || cc->reo_on) {
++      cc_enlist(cc);
++    }
++  }
++}
++
++/* Pacing ---------------------------------------------------------------------------------------- */
++
++/* (No 64-bit divisions where they can be avoided: hundreds of cycles each on a 32-bit CPU.) */
++static void
++cc_set_rate(struct tcp_cc *cc, u32_t rate)
++{
++  rate = LWIP_MAX(rate, 2000U);
++  if (rate != cc->rate) {
++    cc->rate = rate;
++    cc->cost = rate >= (1U << 20) ? (1000000U << 8) / (rate >> 10) : (u32_t)((1000000ULL << 18) / rate);
++  }
++}
++
++/* Bytes per second: n bytes in dt us. */
++static u32_t
++cc_per_s(u32_t n, u32_t dt)
++{
++  u32_t q;
++  if (n < 4294U) {
++    return n * 1000000U / dt;
++  }
++  if (n < 4294967U && (q = n * 1000U / dt) >= 1000U) {
++    return LWIP_MIN(q, 1000000U) * 1000U;
++  }
++  return (u32_t)LWIP_MIN((u64_t)n * 1000000U / dt, 1000000000U);
++}
++
++static void
++cc_charge(struct tcp_cc *cc, u16_t len)
++{
++  if (cc->cost != 0) {
++    u64_t v = (u64_t)(len + 78U) * cc->cost + cc->cfrac;       /* (Headers, preamble, gap.) */
++    cc->next_t += (u32_t)(v >> 18);
++    cc->cfrac = (u32_t)v & 0x3ffffU;
++  }
++}
++
++/* Before a segment goes: 1 = not yet (it waits for tcp_cc_poll). */
++u8_t
++tcp_cc_wait(struct tcp_pcb *pcb, u16_t len)
++{
++  struct tcp_cc *cc = pcb->cc;
++  u32_t now;
++  if (cc == NULL || cc->cost == 0) {
++    return 0;
++  }
++  now = TCP_CC_US();
++  if ((s32_t)(now - cc->next_t) < 0) {
++    if (!cc->paced) {
++      cc->paced = 1;
++      tcp_stat_paced++;
++      cc_enlist(cc);
++    }
++    return 1;
++  }
++  if (now - cc->next_t > cc_slack) {
++    cc->next_t = now - cc_slack;
++  }
++  cc_charge(cc, len);
++  return 0;
++}
++
++/* Frames of a segment --------------------------------------------------------------------------- */
++/* With segmentation offload a segment is up to 11 frames (seg->got: those the peer has, a bit each);
++ * one of them lost is resent alone. */
++
++static u32_t
++seg_seq(const struct tcp_seg *seg)
++{
++  return lwip_ntohl(seg->tcphdr->seqno);
++}
++
++static u32_t
++seg_frames(u32_t mss, const struct tcp_seg *seg)
++{
++  return seg->len <= mss ? 1 : (seg->len + mss - 1U) / mss;
++}
++
++/* Bytes in those of its n frames (a FIN counts as one, with the last frame). */
++static u32_t
++seg_bytes(u32_t mss, const struct tcp_seg *seg, u32_t n, u32_t frames)
++{
++  u32_t c = frames, last = (frames >> (n - 1U)) & 1U;
++  c -= (c >> 1) & 0x5555U;
++  c = (c & 0x3333U) + ((c >> 2) & 0x3333U);
++  c = (c + (c >> 4)) & 0x0f0fU;
++  c = (c + (c >> 8)) & 0x1fU;
++  return c * mss - (last ? n * mss - TCP_TCPLEN(seg) : 0);
++}
++
++/* Bytes of the segment the peer does not have. */
++static u32_t
++seg_left(u32_t mss, const struct tcp_seg *seg)
++{
++  return TCP_TCPLEN(seg) - (seg->got ? seg_bytes(mss, seg, seg_frames(mss, seg), seg->got) : 0);
++}
++
++/* Where unacked begins (the cumulative ACK may be within its first segment). */
++static u32_t
++cc_base(const struct tcp_pcb *pcb)
++{
++  return pcb->unacked != NULL ? seg_seq(pcb->unacked) : pcb->lastack;
++}
++
++/* In flight: what the peer does not have and is not known to be lost. */
++static u32_t
++cc_pipe(const struct tcp_pcb *pcb, const struct tcp_cc *cc)
++{
++  return pcb->snd_nxt - cc_base(pcb) - cc->sacked - cc->lost;
++}
++
++static void
++cc_apply(struct tcp_pcb *pcb, struct tcp_cc *cc)
++{
++  pcb->cwnd = cc->cwnd + cc->sacked + cc->lost - (pcb->lastack - cc_base(pcb));
++}
++
++/* Marks ----------------------------------------------------------------------------------------- */
++
++/* New data up to end went (never sent before). */
++void
++tcp_cc_sent(struct tcp_pcb *pcb, u32_t end)
++{
++  struct tcp_cc *cc = pcb->cc;
++  u32_t step;
++  u8_t i;
++  if (cc == NULL) {
++    return;
++  }
++  if (pcb->unacked == NULL) {
++    cc->min_rtt_t = sys_now();                 /* (After a pause the pipe is empty: no PROBE_RTT.) */
++  }
++  if (pcb->unsent == NULL && cc_pipe(pcb, cc) + pcb->mss < cc->cwnd &&
++      pcb->snd_buf > (pcb->snd_lbb - pcb->lastack) / 4U) {      /* (Else the send buffer is full.) */
++    cc->app_limited = 1;                       /* Nothing more to send: until this has arrived, the */
++    cc->app_end = cc->delivered + cc_pipe(pcb, cc);      /* delivery rate says little. */
++  }
++  if (cc->mark_n == TCP_CC_MARKS) {
++    return;
++  }
++  step = LWIP_MAX(cc->cwnd / 12U, (u32_t)pcb->mss);
++  if (cc->mark_n != 0 &&
++      end - cc->mark[(cc->mark_first + cc->mark_n - 1U) % TCP_CC_MARKS].seq < step) {
++    return;
++  }
++  i = (u8_t)((cc->mark_first + cc->mark_n) % TCP_CC_MARKS);
++  cc->mark[i].seq = end;
++  cc->mark[i].t = TCP_CC_US();
++  cc->mark[i].delivered = cc->delivered;
++  cc->mark_app = (u16_t)((cc->mark_app & ~(1U << i)) | (cc->app_limited ? 1U << i : 0));
++  cc->mark_n++;
++}
++
++/* Losses (RACK) --------------------------------------------------------------------------------- */
++
++static void cc_loss(struct tcp_pcb *pcb, struct tcp_cc *cc, u8_t timeout);
++
++static void
++cc_lost(struct tcp_pcb *pcb, struct tcp_cc *cc, struct tcp_seg *seg)
++{
++  seg->flags |= TF_SEG_LOST;
++  cc->lost += seg_left(CC_MSS(pcb), seg);
++  if (cc->lost_seg == NULL || TCP_SEQ_LT(seg_seq(seg), seg_seq(cc->lost_seg))) {
++    cc->lost_seg = seg;
++  }
++}
++
++/* Something of a segment arrived: what was sent before it and has not is late (RACK). */
++static void
++cc_arrived(struct tcp_cc *cc, const struct tcp_seg *seg, u32_t end)
++{
++  if (seg->flags & TF_SEG_RESENT) {
++    /* Too soon: the original arrived. (The lowest RTT is that of whole segments, the few frames resent
++     * take less time on the line: without allowing for it no probe ever counted, and a burst's lost
++     * tail came back one segment per probe.) */
++    u32_t min = cc->min_rtt, line = cc->best >= 1000U ? cc->pcb->mss * 1000U / (cc->best / 1000U) : min / 2U;
++    if (TCP_CC_US() - seg->sent < min - LWIP_MIN(line, min - min / 4U)) {
++      return;
++    }
++  } else if (TCP_SEQ_LEQ(end, cc->fack)) {
++    cc->reordered = 16;                        /* It filled a hole by itself: for 16 recoveries. */
++  }
++  if ((s32_t)(seg->sent - cc->rack_t) > 0 || (seg->sent == cc->rack_t && TCP_SEQ_GT(end, cc->rack_seq))) {
++    cc->rack_t = seg->sent;
++    cc->rack_seq = end;
++  }
++}
++
++/* The peer has [l, r): the frames of the segment within it are marked. Returns the bytes not known
++ * before. */
++u32_t
++tcp_cc_mark(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t l, u32_t r)
++{
++  struct tcp_cc *cc = pcb->cc;
++  u32_t mss, s, len, n, from, to, add, fresh, all;
++  if (seg->flags & TF_SEG_SACKED) {
++    return 0;
++  }
++  mss = CC_MSS(pcb);
++  s = seg_seq(seg);
++  len = TCP_TCPLEN(seg);
++  n = seg_frames(mss, seg);
++  /* Frames from..to-1 are within it whole. */
++  from = TCP_SEQ_LEQ(l, s) ? 0 : (l - s + mss - 1U) / mss;
++  to = TCP_SEQ_GEQ(r, s + len) ? n : TCP_SEQ_LEQ(r, s) ? 0 : LWIP_MIN((r - s) / mss, n - 1U);
++  if (from >= to) {
++    return 0;
++  }
++  all = (1U << n) - 1U;
++  add = ((1U << to) - (1U << from)) & ~(u32_t)seg->got;
++  if (add == 0) {
++    return 0;
++  }
++  fresh = seg_bytes(mss, seg, n, add);
++  seg->got |= (u16_t)add;
++  for (; !(add & (1U << (to - 1U))); to--);
++  cc->sacked += fresh;
++  if (seg->flags & TF_SEG_LOST) {
++    cc->lost -= fresh;
++  }
++  cc_arrived(cc, seg, to == n ? s + len : s + to * mss);
++  if (seg->got == all) {
++    seg->flags = (u8_t)((seg->flags & ~TF_SEG_LOST) | TF_SEG_SACKED);
++  }
++  return fresh;
++}
++
++/* A segment is acknowledged, and leaves the unacked queue: the hints to it move on. Returns its bytes
++ * not known to have arrived before. */
++u32_t
++tcp_cc_acked(struct tcp_pcb *pcb, struct tcp_seg *seg)
++{
++  struct tcp_cc *cc = pcb->cc;
++  u32_t left = seg_left(CC_MSS(pcb), seg);
++  if (left != 0) {
++    cc_arrived(cc, seg, seg_seq(seg) + TCP_TCPLEN(seg));
++    if (seg->flags & TF_SEG_LOST) {
++      cc->lost -= left;
++    }
++  }
++  cc->sacked -= TCP_TCPLEN(seg) - left;
++  if (cc->sk_seg == seg) {
++    cc->sk_seg = NULL;
++  }
++  if (cc->scan_seg == seg) {
++    cc->scan_seg = seg->next;
++  }
++  if (cc->lost_seg == seg) {
++    cc->lost_seg = seg->next;
++  }
++  return left;
++}
++
++/* The end of the last frame of the segment the peer does not have. */
++static u32_t
++seg_missing_end(u32_t mss, const struct tcp_seg *seg)
++{
++  u32_t n = seg_frames(mss, seg), s = seg_seq(seg);
++  if (!(seg->got & (1U << (n - 1U)))) {
++    return s + TCP_TCPLEN(seg);
++  }
++  while (n > 1U && (seg->got & (1U << (n - 1U)))) {
++    n--;
++  }
++  return s + n * mss;
++}
++
++/* Looks at up to n segments, going on where the last look ended: lost if something sent later has
++ * arrived (sent at the same time: with a higher sequence number). 1: some are. */
++static u8_t
++cc_detect(struct tcp_pcb *pcb, struct tcp_cc *cc, int n)
++{
++  struct tcp_seg *seg = cc->scan_seg;
++  s32_t d, reo;
++  u8_t found = 0, wrapped = 0, soon = 0;
++
++  /* Reordering happens on this path, or little is known yet: 1/4 RTT of patience. */
++  reo = (cc->reordered || cc->sacked < 3U * CC_MSS(pcb)) ? (s32_t)(LWIP_MIN(cc->min_rtt, 4000000U) >> 2) : 0;
++  for (; n > 0; n--) {
++    if (seg == NULL) {
++      if (wrapped || pcb->unacked == NULL) {
++        break;
++      }
++      wrapped = 1;
++      seg = pcb->unacked;
++    }
++    d = (s32_t)(cc->rack_t - seg->sent);
++    if (!(seg->flags & (TF_SEG_SACKED | TF_SEG_LOST))) {
++      if (d > 0 || (d == 0 && TCP_SEQ_LT(seg_missing_end(CC_MSS(pcb), seg), cc->rack_seq))) {
++        if (d >= reo) {
++          cc_lost(pcb, cc, seg);
++          found = 1;
++        } else {
++          soon = 1;
++        }
++      } else if (d <= 0 && !(seg->flags & TF_SEG_RESENT)) {
++        seg = NULL;                            /* (What follows was sent later still.) */
++        continue;
++      }
++    }
++    seg = seg->next;
++  }
++  cc->scan_seg = seg;
++  if (soon && !cc->reo_on) {                   /* (Maybe nothing arrives later to show it.) */
++    cc->reo_on = 1;
++    cc->reo_t = TCP_CC_US() + (u32_t)reo;
++    cc->reo_rack = cc->rack_t;
++    cc->reo_seq = cc->rack_seq;
++    cc_enlist(cc);
++  }
++  return found;
++}
++
++/* The patience is over: what had not arrived then, and still has not, is lost. */
++static void
++cc_reo_over(struct tcp_pcb *pcb, struct tcp_cc *cc)
++{
++  struct tcp_seg *seg;
++  u8_t found = 0;
++  for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++    s32_t d = (s32_t)(cc->reo_rack - seg->sent);
++    if (d < 0 && !(seg->flags & TF_SEG_RESENT)) {
++      break;
++    }
++    if (!(seg->flags & (TF_SEG_SACKED | TF_SEG_LOST)) &&
++        (d > 0 || (d == 0 && TCP_SEQ_LT(seg_missing_end(CC_MSS(pcb), seg), cc->reo_seq)))) {
++      cc_lost(pcb, cc, seg);
++      found = 1;
++    }
++  }
++  if (found && !cc->recovery) {
++    cc_loss(pcb, cc, 0);
++  }
++  cc_apply(pcb, cc);
++}
++
++static err_t
++cc_resend_frame(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t i, u32_t n)
++{
++  u32_t mss = CC_MSS(pcb), off = i * mss;
++  return tcp_resend_flags(pcb, seg, seg_seq(seg) + off, (u16_t)LWIP_MIN(seg->len - off, mss),
++                          i + 1U == n ? (TCPH_FLAGS(seg->tcphdr) & TCP_FIN) : 0);
++}
++
++/* From tcp_output: what is lost goes first, as the window and the pace allow. */
++void
++tcp_cc_resend(struct tcp_pcb *pcb)
++{
++  struct tcp_cc *cc = pcb->cc;
++  struct tcp_seg *seg;
++  u32_t mss = CC_MSS(pcb), left, i, n;
++
++  while (cc->lost != 0) {
++    for (seg = cc->lost_seg; seg != NULL && !(seg->flags & TF_SEG_LOST); seg = seg->next);
++    cc->lost_seg = seg;
++    if (seg == NULL) {
++      for (seg = pcb->unacked; seg != NULL && !(seg->flags & TF_SEG_LOST); seg = seg->next);
++      if (seg == NULL) {
++        cc->lost = 0;
++        break;
++      }
++      cc->lost_seg = seg;
++    }
++    left = seg_left(mss, seg);
++    if (cc_pipe(pcb, cc) + left > cc->cwnd && cc_pipe(pcb, cc) != 0) {
++      return;
++    }
++    if (tcp_cc_wait(pcb, (u16_t)left)) {
++      return;
++    }
++    n = seg_frames(mss, seg);
++    for (i = 0; i < n; i++) {
++      if (!(seg->got & (1U << i)) && cc_resend_frame(pcb, seg, i, n) != ERR_OK) {
++        return;
++      }
++    }
++    seg->flags = (u8_t)((seg->flags & ~TF_SEG_LOST) | TF_SEG_RESENT);
++    seg->sent = TCP_CC_US();
++    cc->lost -= left;
++    cc->lost_seg = seg->next;
++    cc_apply(pcb, cc);
++    if (pcb->rtime < 0) {
++      pcb->rtime = 0;
++    }
++  }
++  cc->lost_seg = NULL;
++}
++
++/* CUBIC ----------------------------------------------------------------------------------------- */
++
++static u32_t
++cc_cbrt(u64_t x)
++{
++  u32_t y = 0;
++  int s;
++  for (s = 63; s >= 0; s -= 3) {
++    u64_t b;
++    y += y;
++    b = 3 * (u64_t)y * ((u64_t)y + 1) + 1;
++    if ((x >> s) >= b) {
++      x -= b << s;
++      y++;
++    }
++  }
++  return y;
++}
++
++static void
++cubic_avoid(struct tcp_pcb *pcb, struct tcp_cc *cc, u32_t acked)
++{
++  u32_t w = LWIP_MAX(cc->cwnd / CC_MSS(pcb), 1U), t, offs, delta, target, inc;
++  if (cc->epoch == 0) {
++    cc->epoch = sys_now() | 1U;
++    cc->frac = cc->est_frac = 0;
++    cc->w_est = cc->cwnd;
++    if (cc->w_max <= w) {
++      cc->k = 0;
++      cc->origin = w;
++    } else {
++      cc->k = cc_cbrt((((u64_t)1 << 40) / 410U) * (cc->w_max - w));      /* C = 410 / 1024 */
++      cc->origin = cc->w_max;
++    }
++  }
++  t = (u32_t)(((u64_t)(sys_now() - cc->epoch) + cc->min_rtt / 1000U) * 1024U / 1000U);
++  offs = LWIP_MIN(t < cc->k ? cc->k - t : t - cc->k, 1U << 17);          /* 1/1024 s */
++  delta = (u32_t)((410U * (u64_t)offs * offs * offs) >> 40);
++  target = t < cc->k ? (cc->origin > delta ? cc->origin - delta : 0) : cc->origin + delta;
++  target = LWIP_MIN(target, w + (w >> 1));
++  acked = LWIP_MIN(acked, 64U * CC_MSS(pcb));
++  if (target > w) {
++    u64_t f = (u64_t)acked * (target - w) + cc->frac;
++    inc = (u32_t)(f / w);
++    cc->frac = (u32_t)(f % w);
++    cc->cwnd += inc;
++  }
++  /* What NewReno would have (0.53 segments a round after a cut to 0.7; 1 above the old window). */
++  {
++    u64_t f = (u64_t)acked * CC_MSS(pcb) * (cc->w_est < cc->w_prior ? 542U : 1024U) + cc->est_frac;
++    u64_t d = (u64_t)cc->cwnd << 10;
++    cc->w_est += (u32_t)(f / d);
++    cc->est_frac = (u32_t)LWIP_MIN(f % d, 0xffffffffU);
++    if (cc->w_est > cc->cwnd) {
++      cc->cwnd = cc->w_est;
++    }
++  }
++}
++
++static void
++cubic_ack(struct tcp_pcb *pcb, struct tcp_cc *cc, u32_t acked, u32_t flight, u8_t round)
++{
++  u32_t mss = CC_MSS(pcb);
++  if (round && cc->state != H_CA) {            /* HyStart++: a round of slow start is over. */
++    if (cc->state == H_CSS && ++cc->cycle >= 5) {
++      cc->state = H_CA;
++      cc->ssthresh = cc->cwnd;
++      cc->w_max = 0;
++    }
++    cc->last_min = cc->cur_min;
++    cc->cur_min = 0xffffffffU;
++    cc->samples = 0;
++  }
++  if (!cc->recovery && acked != 0) {
++    if (flight + (flight >> 1) < cc->cwnd) {   /* Not using the window: it does not grow. */
++      if (cc->epoch != 0) {
++        cc->epoch = 0;
++        cc->w_max = LWIP_MAX(cc->w_max, cc->cwnd / mss);
++      }
++    } else if (cc->cwnd < cc->ssthresh) {
++      if (cc->state == H_SS && cc->samples >= 8 && cc->last_min != 0xffffffffU &&
++          cc->cur_min >= cc->last_min + LWIP_MIN(LWIP_MAX(cc->last_min >> 3, 4000U), 16000U)) {
++        cc->state = H_CSS;                     /* The queue builds up: 1/4 of the growth... */
++        cc->cycle = 0;
++        cc->css_base = cc->cur_min;
++      } else if (cc->state == H_CSS && cc->samples >= 8 && cc->cur_min < cc->css_base) {
++        cc->state = H_SS;                      /* ...unless it was noise. */
++      }
++      acked = LWIP_MIN(acked, 8U * mss);
++      cc->cwnd += cc->state == H_CSS ? acked >> 2 : acked;
++    } else {
++      cc->state = H_CA;
++      cubic_avoid(pcb, cc, acked);
++    }
++  }
++  if (cc->srtt != 0) {                         /* Paced: 2 x the window per RTT, 1.25 x later. */
++    u32_t r = cc_per_s(cc->cwnd, cc->srtt);
++    cc_set_rate(cc, cc->cwnd < cc->ssthresh ? r * 2U : r + (r >> 2));
++  }
++}
++
++/* BBR ------------------------------------------------------------------------------------------- */
++
++static void
++bbr_best(struct tcp_cc *cc)
++{
++  u8_t i;
++  cc->best = 0;
++  for (i = 0; i < TCP_CC_BW_ROUNDS; i++) {
++    cc->best = LWIP_MAX(cc->best, cc->bw[i]);
++  }
++}
++
++static const u16_t bbr_cycle[8] = {320, 192, 256, 256, 256, 256, 256, 256};
++
++static void
++bbr_ack(struct tcp_pcb *pcb, struct tcp_cc *cc, u32_t fresh, u8_t round)
++{
++  u32_t now = sys_now(), us = TCP_CC_US(), bw, bdp, pipe = cc_pipe(pcb, cc), target;
++  u32_t gain = 256, cgain = 512;
++
++  if (round) {
++    if (!cc->full && cc->sampled) {
++      if (cc->best >= cc->full_bw + (cc->full_bw >> 2)) {
++        cc->full_bw = cc->best;
++        cc->full_n = 0;
++      } else if (++cc->full_n >= 3) {
++        cc->full = 1;
++      }
++    }
++    if (cc->sampled) {                         /* (Else the old rates are still the best known.) */
++      cc->sampled = 0;
++      cc->round++;
++      cc->bw[cc->round % TCP_CC_BW_ROUNDS] = 0;
++      bbr_best(cc);
++    }
++  }
++  bw = cc->best;
++  if (bw == 0 || cc->min_rtt == 0xffffffffU) {
++    cc->cwnd += fresh;                         /* (No sample yet: slow start.) */
++    return;
++  }
++  if (cc->min_rtt < 900000U) {
++    bdp = (u32_t)((u64_t)bw * (cc->min_rtt * 4295U) >> 32);      /* (x 2^32 / 10^6; fits in 32 bits) */
++  } else {
++    bdp = (u32_t)((u64_t)bw * cc->min_rtt / 1000000U);
++  }
++
++  switch (cc->state) {
++    case B_STARTUP:
++      if (cc->full) {
++        cc->state = B_DRAIN;
++      }
++      break;
++    case B_DRAIN:
++      if (pipe <= bdp) {
++        cc->state = B_PROBE_BW;
++        cc->cycle = (u8_t)(2U + (LWIP_RAND() % 6U));
++        cc->phase_t = us;
++      }
++      break;
++    case B_PROBE_BW: {
++      u32_t dt = us - cc->phase_t;
++      if ((dt > cc->min_rtt && (cc->cycle != 0 || pipe >= bdp + (bdp >> 2) || cc->recovery ||
++                                dt > 4U * cc->min_rtt)) ||
++          (cc->cycle == 1 && pipe <= bdp)) {
++        cc->cycle = (u8_t)((cc->cycle + 1U) % 8U);
++        cc->phase_t = us;
++      }
++      break;
++    }
++    default:
++      if (pipe <= CC_MIN(pcb) + CC_MSS(pcb) && cc->probe_t == 0) {
++        cc->probe_t = (now + 200U) | 1U;
++      }
++      if (cc->probe_t != 0 && (s32_t)(now - cc->probe_t) >= 0) {
++        cc->min_rtt_t = now;
++        if (cc->probe_min != 0xffffffffU) {
++          cc->min_rtt = cc->probe_min;         /* (The path may have changed.) */
++        }
++        cc->cwnd = LWIP_MAX(cc->cwnd, cc->prior);
++        cc->state = cc->full ? B_PROBE_BW : B_STARTUP;
++        cc->cycle = 2;
++        cc->phase_t = us;
++      }
++      break;
++  }
++  if (cc->state != B_PROBE_RTT && (u32_t)(now - cc->min_rtt_t) > 10000U) {
++    cc->state = B_PROBE_RTT;                   /* The lowest RTT is old: the pipe emptied, briefly. */
++    cc->prior = cc->cwnd;
++    cc->probe_t = 0;
++    cc->probe_min = 0xffffffffU;
++  }
++  if (cc->state == B_STARTUP) {
++    gain = cgain = 739;                        /* 2 / ln 2 */
++  } else if (cc->state == B_DRAIN) {
++    gain = 88;
++    cgain = 739;
++  } else if (cc->state == B_PROBE_BW) {
++    gain = bbr_cycle[cc->cycle];
++  }
++  cc_set_rate(cc, (u32_t)(((u64_t)bw * gain >> 8) * 253U >> 8));
++  /* (Like Linux, 3 bursts more: the ACKs of what we sent wait for our main loop, which the lowest
++   * RTT, measured while the router was idle, does not include.) */
++  target = (u32_t)((u64_t)bdp * cgain >> 8) + 2U * CC_MSS(pcb) + pcb->mss +
++           (u32_t)((u64_t)(bw >> 10) * (3U * cc_slack) >> 10);
++  if (cc->full) {
++    cc->cwnd = LWIP_MIN(cc->cwnd + fresh, target);
++  } else if (cc->cwnd < target) {
++    cc->cwnd += fresh;
++  }
++  cc->cwnd = cc->state == B_PROBE_RTT ? CC_MIN(pcb) : LWIP_MAX(cc->cwnd, CC_MIN(pcb));
++}
++
++/* Events ---------------------------------------------------------------------------------------- */
++
++/* Losses found (a recovery begins), or a time-out. */
++static void
++cc_loss(struct tcp_pcb *pcb, struct tcp_cc *cc, u8_t timeout)
++{
++  u32_t w = LWIP_MIN(cc->cwnd, LWIP_MAX(pcb->snd_wnd, 2U * pcb->mss)), s = w / CC_MSS(pcb);
++  if (!cc->recovery) {
++    cc->recovery = 1;
++    cc->reordered -= cc->reordered != 0;
++    if (cc->algo != TCP_CC_BBR) {
++      cc->w_prior = w;
++      cc->w_max = s < cc->w_max ? s * 870U >> 10 : s;      /* Fast convergence: (1 + 0.7) / 2 */
++      cc->epoch = 0;
++      cc->state = H_CA;
++      cc->ssthresh = LWIP_MAX((u32_t)((u64_t)w * 717U >> 10), CC_MIN(pcb));
++      cc->cwnd = cc->ssthresh;
++    }
++    tcp_stat_fast += !timeout;
++  }
++  cc->recover = pcb->snd_nxt;
++  if (timeout) {
++    cc->cwnd = CC_MIN(pcb);
++    cc->reo_on = 0;
++    cc->mark_n = 0;
++    cc->round_end = pcb->snd_nxt;
++  }
++}
++
++static struct tcp_cc *
++cc_new(struct tcp_pcb *pcb)
++{
++  struct tcp_cc *cc = (struct tcp_cc *)mem_malloc(sizeof(*cc));
++  struct tcp_seg *seg;
++  if (cc != NULL) {
++    if (cc_count++ == 0) {
++      cc_poll_t = cc_gap_t = TCP_CC_US();
++      cc_gap = cc_gap_old = 0;
++    }
++    memset(cc, 0, sizeof(*cc));
++    cc->pcb = pcb;
++    cc->algo = pcb->cc_algo;
++    cc->round_end = pcb->snd_nxt;
++    cc->min_rtt = cc->last_min = cc->cur_min = 0xffffffffU;
++    cc->min_rtt_t = sys_now();
++    cc->cwnd = pcb->cwnd;
++    cc->ssthresh = pcb->ssthresh;
++    cc->rack_t = cc->next_t = TCP_CC_US();
++    cc->rack_seq = cc->fack = pcb->lastack;
++    for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++      seg->got = 0;
++      if (seg->flags & TF_SEG_SACKED) {
++        cc->sacked += TCP_TCPLEN(seg);
++        seg->got = (u16_t)((1U << seg_frames(CC_MSS(pcb), seg)) - 1U);
++      }
++      if ((s32_t)(seg->sent - cc->rack_t) < 0) {
++        cc->rack_t = seg->sent;                /* (Nothing known to have arrived after these.) */
++      }
++    }
++    tcp_stat_cc++;
++  }
++  return cc;
++}
++
++/* An ACK was processed: acked = cumulatively acknowledged now, fresh = known to have arrived now
++ * (SACKed included), flight = in flight before it. */
++void
++tcp_cc_ack(struct tcp_pcb *pcb, u32_t acked, u32_t fresh, u32_t flight)
++{
++  struct tcp_cc *cc = pcb->cc;
++  u32_t hi = pcb->lastack, us;
++  u8_t round = 0;
++
++  if (cc == NULL) {
++    /* (Not for requests, however large the first window: a download's costs nothing here then.
++     * ssthresh: losses came early.) */
++    if ((flight >= CC_START_SEGS * CC_MSS(pcb) || pcb->ssthresh < TCP_CC_SSTHRESH_INF) &&
++        pcb->state >= ESTABLISHED && (pcb->flags & (TF_SACK | TF_INFR | TF_RTO)) == TF_SACK) {
++      pcb->cc = cc_new(pcb);
++    }
++    return;
++  }
++  if (pcb->unacked != NULL && TCP_SEQ_LT(seg_seq(pcb->unacked), hi)) {
++    fresh += tcp_cc_mark(pcb, pcb->unacked, seg_seq(pcb->unacked), hi);    /* (Acknowledged in part.) */
++  }
++  if (acked == 0 && fresh == 0) {
++    return;                                    /* (Data we received, mostly: says nothing new.) */
++  }
++  us = TCP_CC_US();
++  if (TCP_SEQ_GT(pcb->sack_high, hi) && TCP_SEQ_LEQ(pcb->sack_high, pcb->snd_nxt)) {
++    hi = pcb->sack_high;
++  }
++  cc->delivered += fresh;
++  if (fresh != 0) {                            /* (Progress, SACKed data too: the timers start over.) */
++    pcb->tlp_t0 = sys_now();
++    pcb->tlp_done = 0;
++    if (pcb->rtime > 0) {
++      pcb->rtime = 0;
++    }
++  }
++  if (cc->app_limited && (s32_t)(cc->delivered - cc->app_end) > 0) {
++    cc->app_limited = 0;
++  }
++  if (TCP_SEQ_GEQ(hi, cc->round_end)) {
++    round = 1;
++    cc->round_end = pcb->snd_nxt;
++  }
++  while (cc->mark_n != 0 && TCP_SEQ_LEQ(cc->mark[cc->mark_first].seq, hi)) {
++    u8_t i = cc->mark_first;
++    u32_t dt = LWIP_MAX(us - cc->mark[i].t, 1U);
++    u32_t bw = cc_per_s(cc->delivered - cc->mark[i].delivered, dt);
++    cc->mark_first = (u8_t)((i + 1U) % TCP_CC_MARKS);
++    cc->mark_n--;
++    cc->srtt = cc->srtt ? cc->srtt - (cc->srtt >> 4) + (dt >> 4) : dt;
++    if (dt <= cc->min_rtt) {
++      cc->min_rtt = dt;
++      cc->min_rtt_t = sys_now();
++    } else if (dt <= cc->min_rtt + (cc->min_rtt >> 5)) {
++      cc->min_rtt_t = sys_now();               /* (Seen again, about: no need to probe for it.) */
++    }
++    cc->probe_min = LWIP_MIN(cc->probe_min, dt);
++    cc->cur_min = LWIP_MIN(cc->cur_min, dt);
++    cc->samples++;
++    if (cc->algo == TCP_CC_BBR && (!(cc->mark_app & (1U << i)) || bw > cc->best)) {
++      u32_t *b = &cc->bw[cc->round % TCP_CC_BW_ROUNDS];
++      *b = LWIP_MAX(*b, bw);
++      cc->best = LWIP_MAX(cc->best, bw);
++      cc->sampled |= !(cc->mark_app & (1U << i));
++    }
++  }
++  if (cc->recovery && TCP_SEQ_GEQ(pcb->lastack, cc->recover)) {
++    cc->recovery = 0;
++  }
++  if (cc_detect(pcb, cc, CC_SCAN) && !cc->recovery) {
++    cc_loss(pcb, cc, 0);
++  }
++  if (cc->algo == TCP_CC_BBR) {
++    bbr_ack(pcb, cc, fresh, round);
++  } else {
++    cubic_ack(pcb, cc, acked, flight, round);
++  }
++  cc->fack = hi;
++  cc_apply(pcb, cc);
++}
++
++/* Time-out: all the peer does not have is lost (it stays in unacked). */
++void
++tcp_cc_rto(struct tcp_pcb *pcb)
++{
++  struct tcp_cc *cc = pcb->cc;
++  struct tcp_seg *seg;
++  u8_t keep = pcb->nrtx < 2 && !(pcb->unacked->flags & TF_SEG_SACKED);
++  cc->lost = 0;
++  cc->lost_seg = cc->scan_seg = NULL;
++  if (!keep) {                                 /* (The peer may have dropped what it SACKed.) */
++    cc->sacked = 0;
++    cc->sk_seg = NULL;
++  }
++  for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++    seg->flags &= (u8_t)~(keep ? TF_SEG_LOST : (TF_SEG_LOST | TF_SEG_SACKED));
++    if (!keep) {
++      seg->got = 0;
++      tcp_cc_mark(pcb, seg, seg_seq(seg), pcb->lastack);
++    }
++    if (!(seg->flags & TF_SEG_SACKED)) {
++      cc_lost(pcb, cc, seg);
++    }
++  }
++  tcp_stat_rto++;
++  cc_loss(pcb, cc, 1);
++  cc_apply(pcb, cc);
++}
++
++/* Nothing heard for 2 RTTs (tcp_tlp_check): a segment again, the first one missing if the peer has
++ * later ones, else the last one; its arrival shows what else is lost (sent before it: also what was
++ * resent and lost again). */
++void
++tcp_cc_probe(struct tcp_pcb *pcb)
++{
++  struct tcp_cc *cc = pcb->cc;
++  struct tcp_seg *seg = TCP_SEQ_GT(pcb->sack_high, pcb->lastack) ? pcb->unacked : pcb->unacked_last;
++  if (cc->lost == 0 && seg != NULL && !(seg->flags & TF_SEG_SACKED)) {
++    cc_lost(pcb, cc, seg);
++    cc->next_t = TCP_CC_US();
++    cc_apply(pcb, cc);
++    tcp_stat_tlp++;
++    tcp_output(pcb);
++  }
++}
++
++#endif /* LWIP_TCP && LWIP_TCP_CC */
+diff -ruN base/src/core/tcp_in.c new/src/core/tcp_in.c
+--- base/src/core/tcp_in.c	2026-12-17 01:38:55.842312312 +0800
++++ new/src/core/tcp_in.c	2026-12-17 03:35:27.074383307 +0800
+@@ -47,6 +47,7 @@
+ #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
+ 
+ #include "lwip/priv/tcp_priv.h"
++#include "lwip/priv/tcp_cc.h"
+ #include "lwip/def.h"
+ #include "lwip/ip_addr.h"
+ #include "lwip/netif.h"
+@@ -128,6 +129,10 @@
+ }
+ #endif /* TCP_QUEUE_OOSEQ */
+ 
++#if LWIP_TCP_CC
++static u32_t cc_fresh;   /* Bytes this ACK shows the peer has, not known before (SACKed included) */
++#endif
++
+ #if LWIP_TCP_SACK_RECOVERY
+ /* SACK blocks of the segment being processed (tcp_parseopt). */
+ static u32_t sack_left[4], sack_right[4];
+@@ -1013,6 +1018,9 @@
+         } else {
+           pcb->unacked = rseg->next;
+         }
++#if LWIP_TCP_CC
++        pcb->unacked_last = NULL;
++#endif
+         tcp_seg_free(rseg);
+ 
+         /* If there's nothing left to acknowledge, stop the retransmit
+@@ -1248,6 +1256,14 @@
+ 
+     pcb->snd_queuelen = (u16_t)(pcb->snd_queuelen - clen);
+     recv_acked = (tcpwnd_size_t)(recv_acked + next->len);
++#if LWIP_TCP_CC
++    if (pcb->unacked_last == next) {
++      pcb->unacked_last = NULL;
++    }
++    if (pcb->cc != NULL) {
++      cc_fresh += tcp_cc_acked(pcb, next);
++    }
++#endif
+     tcp_seg_free(next);
+ 
+     LWIP_DEBUGF(TCP_QLEN_DEBUG, ("%"TCPWNDSIZE_F" (after freeing %s)\n",
+@@ -1283,6 +1299,9 @@
+ {
+   struct tcp_seg *seg;
+   u8_t i, fresh = 0;
++#if LWIP_TCP_CC
++  struct tcp_cc *cc = pcb->cc;
++#endif
+ 
+   if (!TCP_SEQ_BETWEEN(pcb->sack_high, pcb->lastack, pcb->snd_nxt)) {
+     pcb->sack_high = pcb->lastack;
+@@ -1296,18 +1315,52 @@
+       pcb->sack_high = r;
+       fresh = 1;                           /* (New data SACKed, RFC 6675: a duplicate ACK.) */
+     }
+-    for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
++    seg = pcb->unacked;
++#if LWIP_TCP_CC
++    if (cc != NULL) {
++      if (cc->sk_seg != NULL && TCP_SEQ_GEQ(r, cc->sk_r) && (l == cc->sk_l || TCP_SEQ_GEQ(l, cc->sk_r))) {
++        seg = cc->sk_seg;                  /* The highest block grew, or a new one above it. */
++      } else if ((l == cc->seen[0] && r == cc->seen[1]) || (l == cc->seen[2] && r == cc->seen[3]) ||
++                 (l == cc->seen[4] && r == cc->seen[5])) {
++        continue;                          /* As in the last ACK. */
++      }
++    }
++#endif
++    for (; seg != NULL; seg = seg->next) {
+       u32_t s = lwip_ntohl(seg->tcphdr->seqno);
+       u32_t e = s + TCP_TCPLEN(seg);
+       if (TCP_SEQ_GEQ(s, r)) {
+         break;
+       }
++#if LWIP_TCP_CC
++      if (cc != NULL) {
++        if (TCP_SEQ_GT(e, l)) {
++          u32_t k = tcp_cc_mark(pcb, seg, l, r);
++          cc_fresh += k;
++          fresh |= k != 0;
++          if (cc->sk_seg == NULL || TCP_SEQ_GEQ(r, cc->sk_r)) {
++            cc->sk_seg = seg;
++            cc->sk_l = l;
++            cc->sk_r = r;
++          }
++        }
++        continue;
++      }
++#endif
+       if (!(seg->flags & TF_SEG_SACKED) && TCP_SEQ_GEQ(s, l) && TCP_SEQ_LEQ(e, r)) {
+         seg->flags |= TF_SEG_SACKED;
+         fresh = 1;
+       }
+     }
+   }
++#if LWIP_TCP_CC
++  if (cc != NULL) {
++    for (i = 0; i < 3; i++) {
++      cc->seen[2 * i] = i < sack_num ? sack_left[i] : 0;
++      cc->seen[2 * i + 1] = i < sack_num ? sack_right[i] : 0;
++    }
++  }
++#endif
+   return fresh;
+ }
+ 
+@@ -1501,6 +1554,9 @@
+ {
+   s16_t m;
+   u32_t right_wnd_edge;
++#if LWIP_TCP_CC
++  u32_t cc_una, cc_flight;
++#endif
+ #if LWIP_TCP_SACK_RECOVERY
+   u8_t sack_fresh = 0;
+ #endif
+@@ -1555,6 +1611,11 @@
+      *
+      */
+ 
++#if LWIP_TCP_CC
++    cc_una = pcb->lastack;
++    cc_flight = pcb->snd_nxt - pcb->lastack;
++    cc_fresh = 0;
++#endif
+ #if LWIP_TCP_SACK_RECOVERY
+     if (sack_num != 0 && pcb->unacked != NULL) {
+       sack_fresh = tcp_sack_mark(pcb);
+@@ -1579,6 +1640,11 @@
+               if ((u8_t)(pcb->dupacks + 1) > pcb->dupacks) {
+                 ++pcb->dupacks;
+               }
++#if LWIP_TCP_CC
++              if (pcb->cc != NULL) {
++                /* (tcp_cc_ack finds what is lost.) */
++              } else {
++#endif
+               if (pcb->dupacks > 3) {
+                 /* Inflate the congestion window */
+ #if LWIP_TCP_SACK_RECOVERY
+@@ -1610,6 +1676,9 @@
+                 tcp_sack_resend(pcb, 2);
+               }
+ #endif /* LWIP_TCP_SACK_RECOVERY */
++#if LWIP_TCP_CC
++              }
++#endif
+             }
+           }
+         }
+@@ -1651,6 +1720,11 @@
+ 
+       /* Update the congestion control variables (cwnd and
+          ssthresh). Not during recovery. */
++#if LWIP_TCP_CC
++      if (pcb->cc != NULL) {
++        /* (tcp_cc_ack.) */
++      } else
++#endif
+       if (pcb->state >= ESTABLISHED && !partial) {
+         if (pcb->cwnd < pcb->ssthresh) {
+           tcpwnd_size_t increase;
+@@ -1754,6 +1828,12 @@
+       tcp_send_empty_ack(pcb);
+     }
+ 
++#if LWIP_TCP_CC
++    if (pcb->cc_algo != TCP_CC_RENO) {
++      tcp_cc_ack(pcb, pcb->lastack - cc_una, cc_fresh, cc_flight);
++    }
++#endif /* LWIP_TCP_CC */
++
+     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ackno %"U32_F"\n",
+                                 pcb->rttest, pcb->rtseq, ackno));
+ 
+diff -ruN base/src/core/tcp_out.c new/src/core/tcp_out.c
+--- base/src/core/tcp_out.c	2026-12-17 01:38:55.094307672 +0800
++++ new/src/core/tcp_out.c	2026-12-17 03:35:27.074383307 +0800
+@@ -66,6 +66,7 @@
+ #if LWIP_TCP /* don't build if not configured for use in lwipopts.h */
+ 
+ #include "lwip/priv/tcp_priv.h"
++#include "lwip/priv/tcp_cc.h"
+ #include "lwip/def.h"
+ #include "lwip/mem.h"
+ #include "lwip/memp.h"
+@@ -1297,6 +1298,11 @@
+     return ERR_OK;
+   }
+ 
++#if LWIP_TCP_CC
++  if (pcb->cc != NULL && pcb->cc->lost != 0) {
++    tcp_cc_resend(pcb);
++  }
++#endif
+   wnd = LWIP_MIN(pcb->snd_wnd, pcb->cwnd);
+ 
+   seg = pcb->unsent;
+@@ -1364,6 +1370,11 @@
+   /* useg should point to last segment on unacked queue */
+   useg = pcb->unacked;
+   if (useg != NULL) {
++#if LWIP_TCP_CC
++    if (pcb->unacked_last != NULL) {
++      useg = pcb->unacked_last;              /* (Not from the head: > 1000 with a large window.) */
++    }
++#endif
+     for (; useg->next != NULL; useg = useg->next);
+   }
+   /* data available and window allows it to be sent? */
+@@ -1395,6 +1406,21 @@
+       TCPH_SET_FLAG(seg->tcphdr, TCP_ACK);
+     }
+ 
++#if LWIP_TCP_CC
++    if (pcb->cc_algo != TCP_CC_RENO) {
++      if (tcp_cc_wait(pcb, seg->len)) {      /* Paced: its time has not come (tcp_cc_poll). */
++        if (pcb->flags & TF_ACK_NOW) {
++          return tcp_send_empty_ack(pcb);
++        }
++        break;
++      }
++      seg->sent = TCP_CC_US();
++      seg->got = 0;
++      if (TCP_SEQ_LT(lwip_ntohl(seg->tcphdr->seqno), pcb->snd_nxt)) {
++        seg->flags |= TF_SEG_RESENT;
++      }
++    }
++#endif
+     err = tcp_output_segment(seg, pcb, netif);
+     if (err != ERR_OK) {
+       /* segment could not be sent, for whatever reason */
+@@ -1411,6 +1437,9 @@
+     snd_nxt = lwip_ntohl(seg->tcphdr->seqno) + TCP_TCPLEN(seg);
+     if (TCP_SEQ_LT(pcb->snd_nxt, snd_nxt)) {
+       pcb->snd_nxt = snd_nxt;
++#if LWIP_TCP_CC
++      tcp_cc_sent(pcb, snd_nxt);
++#endif
+     }
+     /* put segment on unacknowledged list if length > 0 */
+     if (TCP_TCPLEN(seg) > 0) {
+@@ -1439,6 +1468,9 @@
+           useg = useg->next;
+         }
+       }
++#if LWIP_TCP_CC
++      pcb->unacked_last = useg;
++#endif
+       /* do not queue empty segments on the unacked list */
+     } else {
+       tcp_seg_free(seg);
+@@ -1675,7 +1707,10 @@
+  * its own, a copy: only the missing bytes go out again whatever the segment's size (segmentation
+  * offload: up to 11 frames), and the netif driver may still hold the segment. Not an RTT sample.
+  */
+-static err_t
++#if !LWIP_TCP_CC
++static
++#endif
++err_t
+ tcp_resend_flags(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t seq, u16_t len, u8_t flags)
+ {
+   struct netif *netif;
+@@ -1756,6 +1791,12 @@
+     return;
+   }
+   pcb->tlp_done = 1;
++#if LWIP_TCP_CC
++  if (pcb->cc != NULL) {
++    tcp_cc_probe(pcb);
++    return;
++  }
++#endif
+   for (seg = pcb->unacked; seg != NULL; seg = seg->next) {
+     prev = last;
+     last = seg;
+@@ -1805,6 +1846,14 @@
+   if (pcb->unacked == NULL) {
+     return ERR_VAL;
+   }
++#if LWIP_TCP_CC
++  if (pcb->cc != NULL) {
++    tcp_cc_rto(pcb);                         /* (The segments stay where they are.) */
++    pcb->rttest = 0;
++    return ERR_OK;
++  }
++  pcb->unacked_last = NULL;
++#endif
+ 
+   /* Move all unacked segments to the head of the unsent queue.
+      However, give up if any of the unsent pbufs are still referenced by the
+@@ -1950,6 +1999,11 @@
+   /* Move the first unacked segment to the unsent queue */
+   /* Keep the unsent queue sorted. */
+   pcb->unacked = seg->next;
++#if LWIP_TCP_CC
++  if (pcb->unacked_last == seg) {
++    pcb->unacked_last = NULL;
++  }
++#endif
+ 
+   cur_seg = &(pcb->unsent);
+   while (*cur_seg &&
+diff -ruN base/src/include/lwip/opt.h new/src/include/lwip/opt.h
+--- base/src/include/lwip/opt.h	2026-12-17 01:38:53.770299458 +0800
++++ new/src/include/lwip/opt.h	2026-12-17 03:35:27.074383307 +0800
+@@ -1277,6 +1277,9 @@
+ /**
+  * LWIP_TCP==1: Turn on TCP.
+  */
++#if !defined LWIP_TCP_CC || defined __DOXYGEN__
++#define LWIP_TCP_CC                     0     /* CUBIC / BBR per connection (core/tcp_cc.c) */
++#endif
+ #if !defined LWIP_TCP || defined __DOXYGEN__
+ #define LWIP_TCP                        1
+ #endif
+diff -ruN base/src/include/lwip/priv/tcp_cc.h new/src/include/lwip/priv/tcp_cc.h
+--- base/src/include/lwip/priv/tcp_cc.h	1970-01-01 08:00:00.000000000 +0800
++++ new/src/include/lwip/priv/tcp_cc.h	2026-12-17 03:35:27.074383307 +0800
+@@ -0,0 +1,103 @@
++/**
++ * @file
++ * Congestion control and loss recovery of bulk senders (lwip-patches/0017): CUBIC with HyStart++ or
++ * BBR, RACK loss detection, pacing. Per connection (tcp_cc_set); TCP_CC_RENO: lwIP's own, unchanged.
++ */
++#ifndef LWIP_HDR_TCP_CC_H
++#define LWIP_HDR_TCP_CC_H
++
++#include "lwip/opt.h"
++
++#if LWIP_TCP && LWIP_TCP_CC
++
++#include "lwip/tcp.h"
++#include "lwip/priv/tcp_priv.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Microseconds, wrapping (pacing, RTT and delivery rate samples). */
++#ifndef TCP_CC_US
++#define TCP_CC_US()         (sys_now() * 1000U)
++#endif
++/* What a paced connection may send at once after waiting: as long as the caller of tcp_cc_poll is
++ * late, within these. */
++#ifndef TCP_CC_BURST_US
++#define TCP_CC_BURST_US     1000U
++#endif
++#ifndef TCP_CC_BURST_MAX_US
++#define TCP_CC_BURST_MAX_US 5000U
++#endif
++#define TCP_CC_MARKS        16
++#define TCP_CC_BW_ROUNDS    10
++#define TCP_CC_SSTHRESH_INF ((tcpwnd_size_t)0x3fffffffUL)
++
++struct tcp_cc {
++  struct tcp_pcb *pcb;
++  struct tcp_cc *next;          /* Waiting for their time to send (tcp_cc_poll). */
++  u8_t algo, waiting;           /* waiting: in that list, for one of the next two: */
++  u8_t paced, reo_on;           /* next_t; reo_t */
++  u8_t state;                   /* BBR: B_*; CUBIC: H_* (slow start) */
++  u8_t cycle;                   /* BBR: phase of PROBE_BW; HyStart++: rounds in CSS */
++  u32_t cwnd, ssthresh;         /* The window: limits cc_pipe(); pcb->cwnd (counted from the
++                                   cumulative ACK) = cwnd + sacked + lost, about */
++  /* What is in flight and what is lost (RACK, RFC 8985) */
++  u32_t sacked, lost;           /* Bytes of unacked: the peer has (SACKed, or before the cumulative
++                                   ACK within the first segment); lost, not sent again yet */
++  u32_t rack_t, rack_seq;       /* Of what arrived, the last sent: when, the end of its last frame */
++  u32_t recover;                /* Recovery ends when this is acknowledged */
++  u8_t recovery, reordered;     /* reordered: seen on this path, recoveries it still counts for */
++  u32_t fack;                   /* The peer had something up to here before this ACK */
++  u32_t reo_t, reo_rack, reo_seq;  /* Patience for reordering: until; rack_t, rack_seq then */
++  struct tcp_seg *sk_seg;       /* Hints into unacked (> 1000 segments with a large window: not */
++  struct tcp_seg *scan_seg;     /*   walked for each ACK): last segment of the highest SACK block */
++  struct tcp_seg *lost_seg;     /*   [sk_l, sk_r); the next to look at; none lost before it */
++  u32_t sk_l, sk_r, seen[6];    /* ...; the blocks of the last ACK */
++  /* Marks: about 12 a round, on data sent for the first time. Passed (acknowledged or SACKed): an
++     RTT sample and a delivery rate sample each. */
++  struct { u32_t seq, t, delivered; } mark[TCP_CC_MARKS];
++  u16_t mark_app;               /* Bit i: sent while app_limited */
++  u8_t mark_first, mark_n;
++  u32_t delivered;              /* Bytes the peer has (acknowledged or SACKed), wrapping */
++  u32_t app_end;                /* app_limited: there was nothing more to send; until delivered */
++  u8_t app_limited;             /*   passes app_end */
++  u32_t round_end;              /* The round ends when this is passed */
++  u32_t srtt, min_rtt, min_rtt_t;  /* us; sys_now() when min_rtt was seen */
++  /* CUBIC (RFC 9438), in segments; HyStart++ (RFC 9406), in us */
++  u32_t epoch, k, origin, w_max, frac, w_est, est_frac, w_prior;
++  u32_t last_min, cur_min, css_base;
++  u16_t samples;
++  /* BBR */
++  u8_t full, full_n, sampled;   /* sampled: a rate sample this round, not app-limited */
++  u32_t round;
++  u32_t bw[TCP_CC_BW_ROUNDS];   /* Best delivery rate of each of the last rounds, bytes/s */
++  u32_t full_bw, prior, phase_t, probe_t, probe_min;
++  u32_t best;                   /* Max of bw[] */
++  u32_t rate, cost, cfrac;      /* Pacing: bytes/s; us per byte, 18 fractional bits (0: not paced) */
++  u32_t next_t;                 /* TCP_CC_US() from which the next segment may go */
++};
++
++extern u32_t tcp_stat_cc;       /* Connections whose sending side got a state (bulk senders) */
++extern u32_t tcp_stat_paced;    /* Times a segment waited for its time */
++
++void  tcp_cc_set(struct tcp_pcb *pcb, u8_t algo);
++void  tcp_cc_free(struct tcp_pcb *pcb);
++void  tcp_cc_sent(struct tcp_pcb *pcb, u32_t end);
++u32_t tcp_cc_mark(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t l, u32_t r);
++u32_t tcp_cc_acked(struct tcp_pcb *pcb, struct tcp_seg *seg);
++void  tcp_cc_ack(struct tcp_pcb *pcb, u32_t acked, u32_t fresh, u32_t flight);
++void  tcp_cc_rto(struct tcp_pcb *pcb);
++void  tcp_cc_probe(struct tcp_pcb *pcb);
++void  tcp_cc_resend(struct tcp_pcb *pcb);
++u8_t  tcp_cc_wait(struct tcp_pcb *pcb, u16_t len);
++void  tcp_cc_more(struct tcp_pcb *pcb);
++void  tcp_cc_poll(void);
++u8_t  tcp_cc_waiting(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LWIP_TCP && LWIP_TCP_CC */
++#endif /* LWIP_HDR_TCP_CC_H */
+diff -ruN base/src/include/lwip/priv/tcp_priv.h new/src/include/lwip/priv/tcp_priv.h
+--- base/src/include/lwip/priv/tcp_priv.h	2026-12-17 01:38:55.594310774 +0800
++++ new/src/include/lwip/priv/tcp_priv.h	2026-12-17 03:35:27.074383307 +0800
+@@ -83,6 +83,9 @@
+ err_t            tcp_rexmit  (struct tcp_pcb *pcb);
+ #if LWIP_TCP_SACK_RECOVERY
+ err_t            tcp_resend_range(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t seq, u16_t len);
++#if LWIP_TCP_CC
++err_t tcp_resend_flags(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t seq, u16_t len, u8_t flags);
++#endif
+ #if TCP_TLP
+ void             tcp_tlp_check(struct tcp_pcb *pcb);
+ #endif
+@@ -274,7 +277,13 @@
+ #define TF_SEG_OPTS_WND_SCALE   (u8_t)0x08U /* Include WND SCALE option (only used in SYN segments) */
+ #define TF_SEG_OPTS_SACK_PERM   (u8_t)0x10U /* Include SACK Permitted option (only used in SYN segments) */
+ #define TF_SEG_SACKED           (u8_t)0x20U /* The peer SACKed all of it (LWIP_TCP_SACK_RECOVERY) */
++#define TF_SEG_LOST             (u8_t)0x40U /* Lost, not sent again yet (LWIP_TCP_CC) */
++#define TF_SEG_RESENT           (u8_t)0x80U /* Sent more than once (LWIP_TCP_CC) */
+   struct tcp_hdr *tcphdr;  /* the TCP header */
++#if LWIP_TCP_CC
++  u32_t sent;              /* TCP_CC_US() when it last went */
++  u16_t got;               /* Frames (TCP_MSS) of it the peer has, a bit each */
++#endif
+ };
+ 
+ #define LWIP_TCP_OPT_EOL        0
+diff -ruN base/src/include/lwip/tcp.h new/src/include/lwip/tcp.h
+--- base/src/include/lwip/tcp.h	2026-12-17 01:38:55.594310774 +0800
++++ new/src/include/lwip/tcp.h	2026-12-17 03:35:27.074383307 +0800
+@@ -341,6 +341,15 @@
+   tcpwnd_size_t cwnd;
+   tcpwnd_size_t ssthresh;
+ 
++#if LWIP_TCP_CC
++  struct tcp_cc *cc;                /* State of a bulk sender (core/tcp_cc.c); NULL: none yet */
++  struct tcp_seg *unacked_last;     /* Last segment of unacked (hint; NULL: not known) */
++  u8_t cc_algo;                     /* TCP_CC_*: tcp_cc_set() */
++#define TCP_CC_RENO   0
++#define TCP_CC_CUBIC  1
++#define TCP_CC_BBR    2
++#endif /* LWIP_TCP_CC */
++
+   /* first byte following last rto byte */
+   u32_t rto_end;
+ 

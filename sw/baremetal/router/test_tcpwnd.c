@@ -33,6 +33,8 @@ int i9_tmr_over(void) { return 0; }
 void i9_set_time(uint32_t s) { (void)s; }
 uint32_t i9_rand32(void) { return (uint32_t)rand(); }
 u32_t sys_now(void) { return 0; }
+uint32_t i9_now_us(void) { return 0; }
+int i9_rx_refuse(struct tcp_pcb *p, int o) { (void)p; (void)o; return 0; }
 int i9_ip4_intercept(struct pbuf *p, const struct ip_hdr *h, struct netif *n) { (void)p; (void)h; (void)n; return 0; }
 struct tcp_pcb_listen *i9_tcp_catchall(struct netif *n) { (void)n; return NULL; }
 struct udp_pcb *i9_udp_catchall(struct netif *n) { (void)n; return NULL; }
